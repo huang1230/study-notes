@@ -1,0 +1,16 @@
+Values()方法：
+
+	此方法的作用是单独将值返回并操作。
+
+	此方法返回的类型是Collection接口类型，因为键是唯一的，但是值不是唯一的，所以为了方便对值的操作，所以就将其直
+
+接返回给Collection接口。
+
+	Collection<【值类型】> s = map.values();
+
+	Iterator  it =s.iterator();
+
+	while(it.hasnext()){
+
+		System.out.println(it.next());
+	}

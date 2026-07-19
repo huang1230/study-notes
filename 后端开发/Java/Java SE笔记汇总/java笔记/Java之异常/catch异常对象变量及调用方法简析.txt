@@ -1,0 +1,38 @@
+catch异常对象变量及调用方法简析：
+
+	其实在catch代码块形参区当中的异常对象，是指向了功能区当中抛出的异常对象，也就是说如果我们用此对象操作了
+
+throwable的getMessage()方法返回异常对象的详细字符串异常信息的话，那么调用的其实是在功能函数当中抛出的对象，因为此
+
+catch代码块当中的变量只是用来代替异常对象的，真正的异常对象是在功能区域当中，但是在catch代码块当中的操作也同样执行，
+
+也就是会出现两个异常信息，那么这表明catch代码块与功能代码块中的异常对象是两个不同的对象，也就是说异常类在功能函数当中
+
+创建了一个对象并抛出，当此异常对象在catch代码块当中进行异常处理的时候，这时候catch当中的变量就会接收传递过来异常对象
+
+当中的信息。如：【ArraysIndexOutOfException s = new ArraysIndexOutOfException】,这个变量就相当于一个新的引用变量来代
+
+替其异常对象操作，所以为两个对象。
+
+	且在异常对象如果转换为字符串来表现的话，其实会显示为该对象所属的异常类名，如：ArraysIndexOutOfException
+
+并不是显示对象所属类型及哈希值【Person@156】，这是因为异常对象自动默认调用了其间接继承的父类throwable中的toString()方
+
+法，创建了一个自己的独特字符串表现形式，也就是【异常对象变量】.toString()，也就是说无论你明确调用还是不明确调用它都会
+
+默认调用此方法。
+
+	并且此对象可以运用 【异常对象】.printStackTrace()方法来输出该异常信息发送的位置。
+
+返回类型：【void】  printStackTrace()
+
+     将此 throwable 及其追踪输出到指定的 PrintWriter。意为将throwable类及其下的子类异常信息输出到指定的控制台中
+
+	如;
+	Exception in thread "main" Demo.FushuException: 数值不能为负数//默认调用toString()方法
+	at Demo.Animal.data(Demo3.java:34)
+	at Demo.Demo3.main(Demo3.java:7)
+	
+	通过以上操作可以发现，虚拟机的默认异常处理机制就是默认调用了throwable异常类下的此方法。
+
+	并且因为异常都会用于存入日志文件当中，而日志文件通常用log4j这个第三方工具来完成，意为 log for java

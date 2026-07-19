@@ -1,0 +1,63 @@
+多catch情况：
+
+	当功能抛出了多个异常对象的时候，这时候就需要再定义若干个相应的catch来处理;
+
+	并且如果此时的功能出现了我们抛出的多个异常对象以外的又一个异常的话，此时我们可以运用到多态的概念与catch方法相
+
+结合，就是直接定义一个异常类型为Exception的异常对象作为接收对象，但是定义了此catch语句的话，必须将其放在所有其子类
+
+catch语句的下面，否则编译失败，因为try检测到抛出的异常之后会沿着数据结构的形式走，并实行就近取用原则，直接将其异常丢
+
+给异常类型为Exception类的catch语句，这是因为Exception类是所有异常的父类，父类完全可以接受所有的异常对象，只不过这种情
+
+况很少见。
+
+代码举例：
+
+public class Exception2 {
+
+	public static void main(String[] args) {
+
+		int a[]=new int []{1,2,3,4,5};
+		try{
+			Anima.data(a, 2);
+			for(int c=0;c<a.length;c++){
+				System.out.println(a[c]);
+			}
+		}
+		catch(AclNtFoundException s){
+			System.out.println("数组引用为空");
+			System.out.println(s.getMessage());
+			s.getStackTrace();
+		}
+		catch(ArraysIndexOutOfException s1){
+			System.out.println("数组角标越界");
+			System.out.println(s1.getMessage());
+			s1.getStackTrace();
+		}
+		catch(FuIndexException s2){
+			System.out.println("数组角标为空");
+			System.out.println(s2.getMessage());
+			s2.getStackTrace();
+		}
+		catch(Exception s3){
+			System.out.println("...");
+		}
+	}
+
+}
+class Anima{
+	public static void data(int  []s ,int a)throws  ArraysIndexOutOfException, FuIndexException//抛出多个异常对象
+	{
+		if(s==null){
+			throw new AclNtFoundException("数组引用为空");
+		}
+		if(a>s.length){
+			throw new  ArraysIndexOutOfException("数组角标越界");
+		}
+		if(a<0){
+			throw new FuIndexException("数组角标为空");
+		}
+		System.out.println(s[a]);//如果没有发生异常则继续执行方法功能
+	}
+}

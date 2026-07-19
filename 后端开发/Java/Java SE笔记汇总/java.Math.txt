@@ -1,0 +1,7 @@
+import java.lang.Math;
+
+Math.random():打印随机数，定义格式：（类型）Math.random()*(定义随机数最大长度)
+
+Math.pow();求数值的立方和
+
+Math.sqrt();返回正确舍入的正平方根，格式：double 【需要求平方根的变量】 Math.sqrt(【条件变量名】);

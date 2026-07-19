@@ -1,0 +1,70 @@
+对象比较：
+	对象比较是一个类所应有的功能，首先先判断地址是否相等【是否为同一个类开辟】，判断地址值是否为空【传入对象接收实例化对象的
+
+值是否为空值】，判断两个对象中的属性【两个实例化对象中的属性值】
+
+一个类不会避免的出现几个对象， 而我们想通过比较方法来比较这些对象的值是否相等，就得通过【传入对象】来代替其中一个实例化对象与另一个实例化对象进行相关比较。
+
+代码举例：
+
+//创建一个类，给该类提供有比较对象的功能
+
+class Re{
+	private int age;
+	private String name;
+	public Re(String name,int age){//先传参数再用对象比较其中两个对象之间的值
+		this.name=name;
+		this.age=age;
+	}
+	public   boolean com(Re s){//传入对象，建立功能,对象比较，让this（当前对象）也就是在主方法中开辟的对象，与传入对象【接收传入者的信息，也就是另一个实例化对象】之间 相比较
+		if(this==s){
+			return true;
+		}
+		if(s==null){//如果在主方法中比较的是一个空值，也就是传入对象接收实例化对象传递过来的地址值是空的，那么就没有比较的意义了
+			return false;
+		}
+		//因为比较方法在类内部，所以属性不受封装局限
+		if(this.name.equals(s.name) && this.age==s.age){//比较两个对象之中的属性值
+			return true;
+		}
+		return false;
+		//需要提醒，因为在类中开辟了两个对象只不过一个是传入对象，一个是主方法开辟的对象，但是由于都是这个类开辟的所以这
+
+两个对象同时指向这个类中的属性【堆内存空间值】。
+	}
+	
+	public int getAge() {
+		return age;
+	}
+	public void setAge(int age) {
+		this.age = age;
+	}
+	public String getName() {//因为返回类型是String类型，所以这个方法属性【name就相当于String类的匿名对象】也可以使用String类的方法 
+		return name;
+	}
+	public void setName(String name) {
+		this.name = name;
+	}
+}
+public class Duixiangbijiao {
+
+	public static void main(String[] args) {
+			Re e = new Re("黄开军",20);
+			Re r = new Re ("黄开军",20);
+			
+			if(e.com(r)){
+		//通过实例化两个对象，一个指向this当前对象，一个指向传入对象，由于传入对象会因为方法执行完毕后被释放，所以需要一
+
+个实例化对象来指向它，也同时指向这个传入对象中的属性值
+				System.out.println("两个对象相等");
+			}
+			else{
+				System.out.println("两个对象不等");
+			}
+	
+	}
+       ·从这里我们可以发现，传入对象相当于方法形参的形式，它是代替实例化对象进行相关操作，同时它也拥有该实例化对象的地址值以及堆
+
+内存值 ，但是跟方法一样，它的作用域是方法区域内，所以一旦方法执行完毕，那么它的地址值也会被释放
+
+·额外重点：因为String 类的特点既是我们传入的字符串属性是null值，也可以编译通过，但是会出现空指针异常【也就是name为null】

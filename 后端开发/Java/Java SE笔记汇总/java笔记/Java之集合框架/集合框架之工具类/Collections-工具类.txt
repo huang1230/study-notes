@@ -1,0 +1,46 @@
+Collections-工具类：
+
+	此类是专门针对于集合操作的静态方法组成。
+
+常见方法：Collections.sort();对List集合进行元素排序。此功能与以下功能相似：
+
+public static <T extends Comparable<? super T>> void sort(List <T> list){
+
+	for(int i=0;i<list.size()-1;i++){
+		for(int j=i+1;j<list.size();j++){
+			if(list.get(i).compareTo(list.get(j))){
+
+			T temp = list.get(i);
+
+			list.set(i,list.get(j));
+
+			list.set(j,temp);
+		}
+
+	}
+    }
+}
+
+
+	  为了提高扩展性，定义泛型机制，并且运用到了泛型的上限以及下限机制，意为传入的集合对象，不管是其父类还是子类
+
+都可以使用此功能，并与其体系中的上下级进行比较。由此可以发现，泛型方法是声明功能接收的类型范围。
+
+	在程序设计当中想使用泛型一般都是要考虑到扩展性的问题，如果当想定义功能为操作集合的元素的时候一定要考虑功能的
+
+具体作用以及功能所需要的条件，比如说想让集合元素进行排序，那么首先元素就得有比较功能，所以此时可以在方法中声明传入的
+
+元素默认继承为某个具体功能的子类，让其传入的集合对象拥有此功能。
+
+	static <T> void sort(List<T> list, Comparator<? super T> c) 根据指定比较器产生的顺序对指定列表进行排序。
+
+	其中的 Comparator<? super T>指的就是传入的比较器可以是声明时的泛型类型的父类所定义的比较器，简单理解就是T接
+
+收到的元素的父类自定义比较器，由此可以发现方法权限区域的泛型声明是后面形参区域泛型声明的源类型。
+
+	static <T> int binarySearch(List<? extends Comparable<? super T>> list, T key)  使用二分搜索法搜索指定列表，
+
+以获得指定对象。 
+
+	对有序的List集合进行二分查找法，并且List<? extends Comparable<? super T>>说明List集合必须实现Comparable接口。
+

@@ -1,0 +1,29 @@
+	方法：
+	Arrays.sort(【数组名】);将数组元素升序排列
+
+	Arrays.binarySraych(【数组名】.【要查找的值】);二分查找法
+
+	System.arraycopy(【被拷贝的数组名】,【数组开始下标点】，【接收拷贝内容的数组名】，【拷贝开始下标点】，【拷贝长度】);将两
+
+组数组的某段内容进行拷贝复制替换
+
+	char  【数组名】[] = 【要转换的字符串数组名】.toCharArray();将输入的字符串转为字符数组
+
+
+
+
+
+异常：
+	Exception in thread "main" java.lang.StackOverflowError：方法递归的栈溢出错误
+
+	java.lang.ArrayIndexOutOfBoundsException:
+
+  这样的异常信息，它表示的是数组角标越界
+
+	java.lang.NullPointerException:空指针异常
+
+	Exception in thread "main" java.lang.NoSuchMethodError：提示类名相同，需要进行改变类名
+
+	Exception in thread "main" java.lang.NoSuchMethodError: 在抽象类方法定义的时候常常会遇到这个情况，这个异常指的是抽象类中
+
+的方法只是定义了这个方法，并没有实现这个方法体的功能

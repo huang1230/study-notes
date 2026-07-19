@@ -1,0 +1,90 @@
+Thread类的方法：
+
+	 【对象】.start();
+
+		使该线程开始执行；Java 虚拟机调用该线程的 run 方法。
+		
+	 System.out.println(thread.toString());
+
+ 		返回该线程的字符串表示形式，包括线程名称、优先级和线程组。输出的是该线程执行的所有内容
+		
+	 System.out.println(thread.getName());
+
+		返回该线程的名称。以Thread为首的后接继承的类开启的其线程对象，以数字形式表示序列，也就是说线程对象0
+
+为第一个，1为第二个，【Thread-【序列号】】因为线程子类在创建的时候就会通过super()方法自动调用父类的名称赋值方法，也
+
+就是说线程子类在一开始创建就已经被赋名字了。
+
+	Thread类源码例：  
+
+	 public Thread(Runnable target) {
+
+       	 init(null, target, "Thread-" + nextThreadNum(), 0);
+    }
+
+	如果想让返回的线程名称为自定义的名称，则直接在构造方法中调用THread的有参方法并传名字参数即可。
+
+	例：super(name);
+
+	Thread.currentThread().getName();
+
+		这个则是表示返回对当前正在执行的线程对象的引用。如果线程子类对象之间创建了线程调用了run()方法，而并
+
+没有调用start()方法开启线程的话，那么此方法不管定义在哪里都会返回的是主线程的名称main，因为子线程并没有开启，所以只
+
+有主线程正在运行，也就是说这个方法是配合start()方法才会有实际意义效果。	
+		
+	 System.out.println(Thread.activeCount());
+
+		返回当前线程的线程组中活动线程的数目。也就是说，创建并开启了几个线程就有几个活动，以数字形式表示，注意:要加上主线程
+		
+	 System.out.println(thread.getPriority());
+
+		返回线程的优先级。1-10 由大到小
+
+	 线程在创建时，继承了父类的优先级。线程创建后，可以在任何时刻调用setPriority方法改变线程的优先级。
+
+	优先级为1-10，Thread类中定义了其中3个常数。
+		(1)MAX_PRIORITY,最大优先级(值为10)
+		(2)MIN_PRIORITY,最小优先级(值为1)
+		(3)NORM_PRIORITY,默认优先级(值为5)*/
+		
+  	 Thread.sleep(1500);
+
+		在指定的毫秒数内让当前正在执行的线程休眠（暂停执行）	
+		
+	 System.out.println(thread.getState());
+		
+		返回该线程的状态。枚举类信息，
+
+		输出New表示至今尚未启动的线程的状态。
+
+		输出RUNABLE 则表示该线程正在运行当中，是可运行线程的线程状态。处于可运行状态的某一线程正在 Java 虚拟
+
+机中运行，但它可能正在等待操作系统中的其他资源，比如处理器。
+
+		输出BLOCKED 表示该线程已休眠，
+
+		输出WAITING 表示某一等待线程的线程状态
+
+		输出TIMED_WAITING 表示具有指定等待时间的某一等待线程的线程状态，
+
+		输出TERMINATED，表示已终止线程的线程状态。线程已经结束执行
+
+	 System.out.println(Thread.interrupted());
+
+		 测试当前线程是否已经中断。
+		
+	 System.out.println(thread.isAlive());
+
+		测试线程是否处于活动状态
+	
+	 System.out.println(thread.isDaemon());
+
+		 测试该线程是否为守护线程。
+	
+	 System.out.println(thread.isInterrupted());
+
+		测试线程是否已经中断
+

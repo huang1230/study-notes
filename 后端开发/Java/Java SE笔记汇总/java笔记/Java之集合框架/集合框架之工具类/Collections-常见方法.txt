@@ -1,0 +1,39 @@
+Collections-常见方法:
+
+	Collections.reverseOrder();返回一个比较器，此比较器的功能是将集合当中的元素自然顺序更改为逆序排序。
+
+	可用于构造参数，可用于单独分离出来作为对象。这个方法也可以将已有的比较器进行逆转排序，将此比较器的比较功能更
+
+改为此方法定义的形式。
+
+此方法的实现原理代码：
+
+	public int compare(String o1,String o2){
+
+	int temp=o2.compareTo(o1);
+
+	return temp;
+
+	}
+
+	此步骤其实就是将调用compareTo()方法比较的对象反过来。	
+
+
+	Collections.replaceAll(【集合】，【旧值】，【新值】);将某个集合当中的某个元素进行替换。
+
+此方法的实现原理：其实就是运用了set(indexOf(【旧值】),【新值】)，先找到旧值的角标在赋值给set()方法要找的索引并将新值
+
+替换到此角标处。
+
+	
+	Collections.fill();将某个集合当中的元素全部替换为其他集合的元素;
+
+	Collections.shuffie();使用默认随机源对指定列表进行置换。意思就是将一个集合当中的默认元素在其集合当中的位置进
+
+行随机替换。
+
+	Collectios.nenumeratio();将某个集合转换为枚举类型返回【只有Vector集合才有枚举】。
+
+
+
+	

@@ -1,0 +1,34 @@
+KeySet()方法：
+
+	KeySet()方法是Map集合当中一种获取键值对的方式，因为Map集合与Collection集合并没有什么关系，而迭代器Collection
+
+集合体系当中的一个重要特性，所以其并不拥有Iterator功能，需要通过此方法间接获取到Collection体系下Set集合的Iterator迭
+
+代器来迭代Map集合的元素。
+
+	 Set<K> keySet() ：根据键返回此映射中包含的键的 Set 视图。返回类型为Set集合，具体接收类型是Map集合的键。也就
+
+是说返回的元素的Map集合的键，视图指的是可视化的映射关系，可以直接为外部看见以及取用的一种结构图表，就像集合数组当中
+
+的元素一样，可以被外部取用。因为是要保证键的唯一性，所以是存储到Set集合当中。
+
+	实现原理:先通过KeySet()方法将Map集合的所有键存储到Set集合当中，再借助Set集合的迭代器来取出所有的键， 然后让
+
+键用Map集合自身的get()方法逐个返回其对应的值。
+
+代码举例：
+
+		Map<Integer,String> map =new HashMap<Integer,String>();
+		map.put(0, "黄开军");
+		map.put(1, "黄军");
+		map.put(2, "黄开");
+		map.put(3, "黄开军军");
+		map.put(4, "黄煌");
+		map.put(5, "黄凰");
+		Set<Integer> set =map.keySet();//将键存储到Set集合当中
+		Iterator<Integer> it =set.iterator();
+		while(it.hasNext()){
+			Integer in =it.next();
+			String value =map.get(in);//通过Set集合的迭代器依次迭代出的键调用get()方法返回其键对应的值
+			System.out.println(in+":"+value);
+		}

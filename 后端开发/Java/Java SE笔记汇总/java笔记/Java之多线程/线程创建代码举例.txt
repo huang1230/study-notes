@@ -1,0 +1,50 @@
+
+具体步骤：	
+
+	1、定义一个类继承Thead类
+	
+	2、覆盖Thead类的run()方法
+	
+	3、直接创建Thread的子类对象创建线程
+	
+	4、调用start()方法开启线程并调用线程的run()方法
+
+线程创建代码举例：
+
+	class Demo extends Thread{//继承于Thead类，拥有了Thead类中的所有特性
+		private String name;
+		private int age;
+		public Demo(String name,int age){
+		this.name=name;
+		this.age=age;
+  }
+	public void run(){
+
+		for(int a=0;a<10;a++){
+
+			System.out.println("姓名："this.name)
+
+			for(int c=-99999;c<999999;c++){
+
+			System.out.println("年龄："+this.age);
+
+			data();//就像run()方法是是封装线程要执行的任务的代码一样，它的性质也是普通方法，调用其他方法
+
+也相当于讲其他方法的内容同样封装在其中，这样就扩展了线程要执行的任务内容。
+	}
+}
+}
+	public void data(){
+		System.out.print("---------");
+}
+	public static void main (String []args) {
+
+		Demo d1 =new Demo("黄开军",18)//创建线程，描述线程
+		Demo d2 =new Demo("黄煌",5)
+		d1.start();//开启线程，并自动调用调用这个方法的对象中的run()方法
+		d2.start();
+	}
+}
+	这样此程序就有至少表面上的三个线程在运行，分别是主线程，两个自定义线程，而且因为CPU会随机切换对线程的指向，
+
+所以其线程执行之后显示的内容也有可能不会为顺序结构。

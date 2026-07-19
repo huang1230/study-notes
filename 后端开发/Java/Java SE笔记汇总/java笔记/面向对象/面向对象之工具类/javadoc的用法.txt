@@ -1,0 +1,16 @@
+﻿
+
+javadoc的编译命令：javadoc -d Arrays -encoding UTF-8 -charset UTF-8 -author -version Arrays.java
+
+但在用这条命令编译之前先得进入到*.java文件所在的路径才能使用此命令。
+
+此语句简析：
+
+Javadoc 【所寻找的源文件目录】 【定义产生的API文件名】 【-auther声明API文档产生的作者】【-version 声明此API文档的版本信息】【想要编译的源文件】
+
+javadoc 文档注释【@】的用法：
+
+	@author 【作者名】 这是在生成API文档的时候声明的作者信息
+	@version 【版本】 声明当前使用环境的JDK版本信息
+	@param 【变量名】 声明所使用的变量的作用
+	@return           声明当前方法的返回类型，如果没有return返回关键字则不需要写该文档声明

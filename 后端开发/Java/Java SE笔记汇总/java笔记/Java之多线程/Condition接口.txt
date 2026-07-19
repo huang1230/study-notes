@@ -1,0 +1,65 @@
+Condition接口：
+
+	虽然用Lock接口实现了自定义锁操作，让同步锁实现了更具有灵活性的特点，但是因为同步锁是通过Lock接口来创建的，也
+
+就是说锁对象变成了Lock，那么这样的话，如果想在Lock互斥锁区域当中使用wait()方法就不能直接通过this引用了，因为此处的所
+
+属对象已经不是本类，而Lock接口的对象了。
+	
+	【同步函数与同步代码块之所以能使用this是因为其的所属对象是类本类对象，是通过本类对象锁创建的】
+
+	而为了避免此问题就需要使用到Condition接口来实现在Lock锁区域当中继续使用wait()方法，让其功能正常运行。
+
+	Condition 将 Object 监视器方法（wait、notify 和 notifyAll）分解成截然不同的对象，以便通过将这些对象与任意 
+
+Lock 实现组合使用，为每个对象提供多个等待 set（wait-set）。其中，Lock 替代了 synchronized 方法和语句的使用,Condition
+
+ 替代了 Object 监视器方法的使用。 也就是说锁被封装成对象代替了synchronized ，提高了其同步的灵活性，而Condition将
+
+Object类的（wait、notify 和 notifyAll）方法各自封装成一个对象，可以与Lock锁组合来实现，多个（wait、notify notifyAll
+
+）的组合，使其方法功能更灵活性，因为一个Lock锁是单独一个对象，不是像this一样是整个体系的对象，只会有一个。
+
+	因为在synchronized 同步块当中，因为this对象引用的原因，所以一个synchronized 当中只能有一组wait()与notify
+
+()/notifyAll()方法的组合，而当Lock将锁封装成对象以及Condition将wait、notify notifyAll方法也封装成对象之后，就可以在
+
+同一个方法体当中定义多个Lock锁区域，以及在锁区域当中多个wait、notify notifyAll方法组合来指向同一个锁，以此达到更复杂
+
+的操作。
+
+	Condition将Object类当中的wait、notify notifyAll方法，定义为了 await()，signal，signalAll。功能类似。
+
+实现Condition类的监视器对象实例：
+
+	因为Condition类将Object类的wait、notify notifyAll方法单独另外封装成了另外的对象，所以意味着只有Condition类自
+
+己才能获取这些监视器对象，并且在Lock接口方法当中预先设置了对监视器对象的获取方法：newCondition();返回类型是Condition
+
+类类型，意味着接收的引用必须是Condition自己，而是用Lock锁对象来调用的，就意味着其监视器对象的服务对象是调用它的Lock
+
+锁对象。
+
+代码举例：
+
+	Lock s =new ReentrantLock();
+	
+	Condition d =s.newCondition();//将锁对象获取到的监视器方法传递给Condition自己所创建的对象，这样就能让其对象
+
+使用监视器方法。
+
+	Condition q =s.newCondition();//创建多个监视器方法为同一个锁对象服务，【由谁调用就监视谁】
+
+	q.await();q.signal();..由Condition自己的对象来调用，服务的是调用监视器对象的锁对象。功能一致。
+
+	并且Condition的监视器方法由于可以指向多个线程对象，那么就可以运用其线程调用监视器方法来指定某个线程唤醒，或
+
+者指定某个线程等待。这样就实现了本方指定对方唤醒的具体操作，避免了notify()会随机唤醒任一线程的不确定性。
+
+	简单理解就是谁调用唤醒/等待操作，谁就进入唤醒/等待操作。
+
+	这就解决了在synchronized同步块中只能用synchronized的所属对象调用监视器方法的问题。因为在synchronized同步块当
+
+中，只有synchronized锁的对象才能调用，也就是在同一锁当中只能由其自己调用监视器方法。在Lock锁中，通过Condition创建多
+
+个监视器对象，各自的监视器对象监视各自的线程，就能避免此问题。

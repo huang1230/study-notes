@@ -1,0 +1,102 @@
+·LinkedList集合特有方法：
+
+		void addFirst(E e) 
+
+          		将指定元素插入此列表的开头。 
+
+ 		void addLast(E e) 
+
+        		  将指定元素添加到此列表的结尾。 
+		Object clone() 
+
+       		   返回此 LinkedList 的浅表副本。 
+
+		Iterator<E> descendingIterator() 
+
+        		  返回以逆向顺序在此双端队列的元素上进行迭代的迭代器。 
+
+		E element() 
+
+          		获取但不移除此列表的头（第一个元素）。 
+
+ 		E getFirst() 
+
+          		返回此列表的第一个元素。 
+
+ 		E getLast() 
+
+          		返回此列表的最后一个元素。 
+
+		ListIterator<E> listIterator(int index) 
+
+        		  返回此列表中的元素的列表迭代器（按适当顺序），从列表中指定位置开始。 
+
+ 		boolean offerFirst(E e) 
+
+          		在此列表的开头插入指定的元素。 
+
+ 		boolean offerLast(E e) 
+
+       		   在此列表末尾插入指定的元素。 
+
+		E peek() 
+
+       		   获取但不移除此列表的头（第一个元素）。
+ 
+ 		E peekFirst() 
+
+       		   获取但不移除此列表的第一个元素；如果此列表为空，则返回 null。 
+
+ 		E peekLast() 
+
+      		    获取但不移除此列表的最后一个元素；如果此列表为空，则返回 null。 
+
+ 		E poll() 
+
+          		获取并移除此列表的头（第一个元素） 
+
+ 		E pollFirst() 
+
+         		 获取并移除此列表的第一个元素；如果此列表为空，则返回 null。 
+
+ 		E pollLast() 
+
+         		 获取并移除此列表的最后一个元素；如果此列表为空，则返回 null。 
+
+ 		E pop() 
+
+    		      从此列表所表示的堆栈处弹出一个元素。 
+
+ 		void push(E e) 
+
+    		      将元素推入此列表所表示的堆栈。 
+
+		E removeFirst() 
+
+     		     移除并返回此列表的第一个元素。 
+
+ 		boolean removeFirstOccurrence(Object o) 
+
+      		    从此列表中移除第一次出现的指定元素（从头部到尾部遍历列表时）。 
+
+ 		E removeLast() 
+
+      		    移除并返回此列表的最后一个元素。 
+
+ 		boolean removeLastOccurrence(Object o) 
+
+      		    从此列表中移除最后一次出现的指定元素（从头部到尾部遍历列表时）。 
+
+·注意：从JDK版本之后LinkedList新加的
+
+	offerFist()/offerLast(),功能与set()方法一致
+
+	peekFirst()/peekLast()，功能与getFirst()/getLast()方法一致，获取不移除列表元素，但是如果操作的链表为空，
+
+getFirst()/getLast()会抛出NoSuchElementException【无法找到元素异常】，而peekFirst()/peekLast()却是返回null值
+
+	pollFirst()/pollLast()，功能与removeFirst()/removeLast()方法一致，获取并移除列表元素,区别与上同理。这意味着
+
+用新加的peekFirst()/peekLast()与pollFirst()/pollLast()方法获取元素不会因为抛出异常而导致操作终止，可以进行更近一步的
+
+操作方式。

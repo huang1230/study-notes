@@ -1,0 +1,42 @@
+将非同步集合转化为同步集合：
+
+	Collections.synchronizedCollection/Set/list/Map...();将不同步的集合转化为同步集合。
+
+	此方式的实现步骤是以内部类的形式来完成的，将实现同步的步骤封装在内部类当中，然后将此类的对象暴露出去，而具
+
+体的将集合的方法进行同步化，其实就是自定义多个方法，在方法中直接调用想要同步的集合的方法，并且将其加在同步区域当中
+
+，并且内部类再实现要转换的集合的接口即可。内部类实现了接口就意味着也是此接口当中的一员，那么就能使用其接口的方法。
+
+实现思路代码举例：
+
+class MYList {
+
+	public static List SynList(List list){
+
+	return new MYList (list);
+
+	}
+
+	private class SynList implements List{//私有内部类实现了List接口就可以使用其的方法并将其方法同步化
+		
+		private List list;	//因为内部类为成员，所以可以访问此类中传进来的List集合
+
+		private final Object lock =new Obkect();//创建锁，并且不可修改
+
+		SynList(List list){
+
+		this.list=list;
+
+	    }
+		public boolean add(Object obj){
+
+		synchronized(lock){//将其同步化。
+
+		return list.add(obj);
+
+		}
+	}
+    }
+}
+	ArrayList array =new ArrayList();array=MYList.SynList(array);这样就相当于是将不同步的集合变成了同步集合。

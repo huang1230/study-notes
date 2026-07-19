@@ -1,0 +1,57 @@
+Map.EntrySet()方法：
+
+	Map集合除了运用KeySet()方法取出键值之外，还可以通过EntrySet()方法来获取。
+
+Map.EntrySet()方法：返回的是返回此映射中包含的映射关系的 Set 视图。也就是说此方法返回的是键值之间的关系表示。
+
+	也就是说在Map集合当中把一个个键值对都封装成了对象，为映射关系对象存储，并可以利用此对象直接操作键值对。而这
+
+个映射关系对象的类型就是Map.Entry类型，此类型是个分离出来的接口。
+
+	实现原理：通过Entry()该方法将键与值的映射关系对象返回给Set集合，然后再借助Set集合的迭代器迭代键与值的映射关
+
+系对象来同时取出键与值两者。
+
+代码举例：
+
+	Map<Integer,String> map =new HashMap<Integer,String>();
+
+	Set<Map.Entry<Integer,String>> set =map.entrySet();
+	
+	Iterator<Map.Entry<Integer,String>> it =set.iterator();
+
+	while(it.hasNext()){
+	
+	Map.Entry<Integer,String>  entry =it.next();//将映射关系对象返回
+
+	Integer in = entry.getKey();//利用映射对象将其存储的键单独取出
+
+	String value = entry.getValue();//利用映射对象将其存储的值单独取出
+
+}
+
+Map.Entry<【键】,【值】>接口：
+
+方法摘要 
+
+ 	boolean equals(Object o) 
+
+          比较指定对象与此项的相等性。 
+
+	 K getKey() 
+
+          返回与此项对应的键。 
+
+ 	V getValue() 
+
+         	 返回与此项对应的值。 
+
+ 	int hashCode() 
+
+          返回此映射项的哈希码值。 
+
+ 	V setValue(V value) 
+
+          用指定的值替换与此项对应的值（可选操作）。 
+
+	此接口将键值对的操作单独分离出来，能对键值对做更近一步的操作。

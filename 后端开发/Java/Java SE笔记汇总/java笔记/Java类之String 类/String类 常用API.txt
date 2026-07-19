@@ -1,0 +1,73 @@
+方法类型区别：
+
+构造方法类型：
+	
+  指的是只能在构造方法中使用，也就是对象新开辟的时候使用。
+
+普通方法类型：
+   指的是在方法中进行调用的方法。
+
+方法：
+	public String (char[] value):将字符数组中的所有内容变为字符串
+
+	public String (char[]value【数组名】, int offset【转换开始索引点，从0开始】 , int count【结束位置索引点】):将部分字符数组中内容变为字符串型
+
+	public char【数组名】 charAt(int index【数组索引点】 ) :取得指定索引位置的字符，索引从0开始
+
+	public char[]toCharArray() :将字符数组变为字符串并返回。
+	
+	public String  (byte[] bytes);将字节数组变为字符串
+
+	public String（byte[],int offset ,int length）:将部分字节数组变为字符串
+
+	public byte[]  getbytes():将字符串以字节数组的形式返回
+
+	public byte[]getbytes(String charsetName):编码转换处理。常见异常：throws UnsupportedEncodingException
+	
+	public boolean equals(Stirng anObject):区分大小写比较
+
+	public boolean equalsignoreCase(String anotherString ):不区分大小写比较
+
+	public int compareTo(String anotherString):比较两个字符串的大小关系
+
+	public boolean contains(String s):判断某一个子字符串是否存在
+
+	public int index(String str ): 从头开始查找指定字符串的位置，查到了返回位置的开始索引，如果查不到返回-1
+
+	public int indexOf(String str,int fromindex);从指定位置开始查找子字符串的位置
+
+	public int lastindex(Stirng str)由后向前查找子字符串的位置
+
+	public int lastindexOf(String str,int fromindex):从指定位置由后向前查找
+
+	public boolean startsWith(String prefix):从头开始判断是否以指定的字符串开头
+
+	public boolean startsWith（String prefix,int toffset）:从指定位置开始判断是否以指定的字符串家头
+
+	public boolean endsWith (String suffix):判断是否以指定的字符串结尾
+
+	public String replaceAll(String regex,String replacement):替换所有的内容
+
+	public Stirng replaceFirst(Stirng regex.String replacement):替换首个内容
+
+	public String[] split (String regex):将字符串全部拆分
+
+	public String[] split (String  regex,int limit) :将字符串部分拆分，该数组长度就是limit极限
+
+	public String substring(int beginindex):丛指定索引截取到结尾
+
+	public String substring (int beginindex,int endindex)：截取部分内容
+
+	public String trim():去掉字符串中的左右空格，保留中间空格
+
+	public String toUpperCase():字符串转大写
+
+	public String toLowerCase();字符串转小写
+
+	public String intern();手工将字符串转入对象池
+	
+	public String concat(String str):字符串连接，等同于“+”
+
+	public int length():取得字符串长度
+
+	public boolean isEmpty():判断是否为空字符串，（但不是null,而是长度为0）

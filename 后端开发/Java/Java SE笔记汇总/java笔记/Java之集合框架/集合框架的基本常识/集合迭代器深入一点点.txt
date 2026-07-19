@@ -1,0 +1,15 @@
+	ArrayList集合使用的迭代器是在内部当中直接实现了Listiterator接口的原始功能，返回类型是Listiterator，所以此集
+
+合的迭代器就拥有了Listiterator迭代器的功能
+
+	LinkedList则与ArrayList集合一致，使用了其父类List接口独特的ListIterator列表迭代器，
+
+	HashSet集合使用的迭代器则是通过Map集合的keySet()方法调用其父类Set集合当中的迭代器，但是Set集合的迭代器还是
+
+Iterator的原始迭代器功能，由此可以发现，HashSet是融合了Map集合的一部分特性与Set集合的特性，由此产生出HashSet集合的迭
+
+代器可以进行哈希元素操作。
+
+	TreeSet集合使用的则是通过NavigableMap接口的navigableKeySet()方法调用的iterator迭代器，但是去方法返回的类型是
+
+Iterator，在添加了NavigableMap接口的特性之后又拥有了迭代器的功能

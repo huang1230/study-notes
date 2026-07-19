@@ -1,0 +1,80 @@
+实现Runnable接口线程的原理：
+
+	为什么传递了Runnable接口类型的子类对象就能调用Thread类中的run()方法并运用start()开启线程？
+
+  这是因为其实在Thread已经事先定义好了Runnable类型的引用对象，也就是持有了对Runnable类的引用，并且又定义了用于接收
+
+Runnable子类对象实参的有参构造方法，并将接收了传递过来的Runnable子类实参对象的Runnable类构造形参与事先定义好的
+
+Runnable类引用对象进行传递，也就是将外部Runnable子类对象传递给Thread类内部当中的Runnable类引用对象，这样这个引用对象
+
+就能在Thread类中代替外部Runnable子类对象进行相应的操作，也就是说Thread类中将其Runnable类引用对象设置为了该类的成员，
+
+此成员是个外部类的引用对象，既然是此类的成员那么就能在其内部进行操作。
+
+       并且Thread类当中的start()方法是默认自动调用run()方法的，也就是说一旦Thread类调用了start()方法，那么就会自动运
+
+行其run()方法，Runnable类引用对象能通过Thread类调用自己的run()方法的关键点就在于Thread类在其run()方法当中设定了一个
+
+判断语句，如果Runnable类引用对象不为空，【因为对象一产生就会有默认值也就是对象的地址值，所以此语句一定生效】则由
+
+Runnable类引用对象调用自己的run()方法，且因为Runnable类的子类覆写了Runnable类的run()方法，所以调用的就是其子类中run
+
+()方法的内容，同理，如果某个类继承了Thread类并覆写了其的run()方法那么调用的就是其子类的run()方法内容，且因为Thread的
+
+子类覆写了其run()方法，所以其Thread类中的判断语句也被覆盖了。而如果Runnable类并没有传递其子类实参对象，那么Thread类
+
+调用的就是自己或其子类覆写后的run()方法，但是因为开启线程的方法只有Thread类才有，所以还是需要通过Thread类来开启线程
+
+，但是此时线程执行的任务却是Runnable子类对象中的run()方法内容。
+
+Runnable子类对象传递过程代码举例：
+
+interface Runnable{
+
+	void run();
+
+}
+class De implements Runnable{
+
+	public void run() {//因为子类覆写了Runnable的run()方法所以执行的是此类的run()方法内容
+
+		System.out.println("Demo...run");
+	}
+}
+public class Thread implements Runnable{//将其假设为Thread类
+
+	private Runnable r;//持有了Runnable接口类型的引用对象
+
+	public Thread(){}
+	public Thread (Runnable r){//如果此构造方法生效，则将其形参与引用对象进行传递
+
+		this.r=r;//将传递过来的Runnable子类对象赋值给此Runnable类在Thread的引用对象
+
+	}
+	public void start (){//默认调用run()方法
+
+		run();
+	}
+	public void run(){//如果没有传入Runnable子类对象，那么此语句也不会产生
+
+		if(r!=null){//如果传入了Runnable子类对象，因为对象都至少会有一个默认值，就是地址值，所以此语句生效，
+
+调用的是Runnable子类覆写Runnable接口的run()方法
+
+			r.run();//但如果此语句没有生效，也就是没有传递对象，有参构造没有生效，那么Thread就会默认调用
+
+自己的run()方法,
+
+					//但可以发现就算此语句生效，如果Thread当中的run()方法还有内容照样会执行。可
+
+以发现其实运行run()方法的主体还是Thread类本身
+		}
+	}
+public static void main(String[] args) {
+	Thread s = new Thread(new De());//传递Runnable的子类实参对象
+		s.start();
+	}
+}
+
+	注意：多个线程创建于一个类实例就表明是多个线程共享一个资源。

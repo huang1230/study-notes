@@ -1,0 +1,43 @@
+Collection框架体系的常见方法：
+
+	1、添加：
+
+	【boolean】 add(E e);接收类型是对象，返回类型是布尔类型，意思是指返回true则添加成功，否则添加失败。而其中的E
+
+ 指的是要接收的类型，就像Object，可以接收任何类型，但是也可以自己定义具体接收类型。【一次添加一个对象】。
+
+	【boolean】addAll(Collection <? extends > E) 【一次添加多个对象】，Collection指的是具体接收的集合类型，此功
+
+能是将某个集合中的某些元素，一次性添加到此集合当中。
+
+	2、删除：
+
+	【boolean】remove(Object obj);删除集合当中的具体某个对象，注意：集合的此功能会自动改变集合的长度，也就是随着
+
+删除元素的个数，集合会将长度自动减去删除的元素，返回之后剩下的长度。
+
+	【boolean】removeAll(Collection <?> c);此方法的功能是在此集合容器当中，除了删除从某个集合容器传递过来的某些
+
+对象，还会将两个集合当中的相同元素从调用removeAll的集合中删除。
+
+	【void】clear() 移除此Collection中的所有元素
+
+	3、判断查找：
+
+	【boolean】contains(Object obj);给定某个对象，判断此集合当中是否有此对象。
+
+	【boolean】containsAll(Collection <?> c);给定某个集合。判断此集合当中是否有此集合当中的所有元素。、
+
+	4、获取元素：
+
+	【int】size();返回此结合的大小长度。
+
+	【Iterator <E>】 iterator();返回在此集合当中进行迭代的迭代器。此方法的功能是取出集合中的元素。叫迭代器。
+
+	5、其他：
+
+	【boolean】retainAll(Collection c);取出双方集合的交集。此功能与removeAll()方法相反，它的功能是只保留两个集合
+
+当中相同的元素，其他的都清除。
+
+	【Object []obj】toArray();将指定集合转换成数组。

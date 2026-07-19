@@ -1,0 +1,63 @@
+异常父子类覆写规则代码举例：
+
+ class AException extends Exception{//父异常}
+
+ class BException extends A{//子异常}
+
+class CException extends Exception{//其他异常类}
+
+此体系：
+
+Exception 
+
+	|-A
+	  |-B
+
+	|-C
+
+代码举例：
+
+  class Fu  {
+
+  	public void data()throws A{
+
+
+  }
+}
+  class Zi extends Fu(){
+
+ 	public void data()throws A/B  【！C】当子类覆写了父类的抛出异常方法时要么抛出其父类的异常，要么抛出其异常的子
+
+类	{
+
+
+   }
+}
+
+错误示范：
+
+	class test{
+
+
+   	public void sun (Fu f){
+
+		try{
+
+		f.data();
+	}
+		catch(A a){//其他类在调用父类的异常方法时，一般只会对其父类方法抛出的异常做针对性处理。
+
+		}
+	}
+}
+	main(){
+
+		test s =new test();
+
+		s.sun(new Zi());
+
+		//运用到多态形式，这时候如果传的是其子类，那么就会找子类覆写过父类方法的方法，而如果此时的子类覆写方
+
+法抛出的是其他的异常，那么因为test类并没有预先对其异常做出处理操作，所以程序就会停止执行。
+
+}

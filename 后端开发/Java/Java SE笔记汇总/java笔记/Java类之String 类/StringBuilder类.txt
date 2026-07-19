@@ -1,0 +1,21 @@
+StringBuilder类：
+
+	StringBuilder类与StringBuilder类的功能是完全一致的，最大的区别StringBuilder类不会执行线程同步，而
+
+StringBuffer类可以执行线程同步，但是其效率比较低，也就是说对于单线程的时候优先使用StringBuilder，其因为不考虑线程同
+
+步的原因，所以会比StringBuffer效率更快，而在多线程需要用到同步的时候就需要使用StringBuffer了。
+
+	这是因为当线程在分布执行StringBuffer类的某些方法的时候，比如说线程1执行append添加，线程2执行delete删除，此时
+
+要避免程序出现线程任务执行错误，就需要预先设定到同步，但是如果此时是单个线程在使用StringBuffer的这些方法的时候，因为
+
+每个方法都有同步锁，每调用一次判断一次是否有锁，这样会导致其效率很低，所以这时候就可以用StringBuilder来解决此效率问
+
+题。StringBuilder不需要考虑同步锁，只限于单线程使用。
+
+	由此发现StringBuilder的出现是为了提高缓冲区的执行效率。总结：单线程使用StringBuilder，多线程要用到同步的时候
+
+使用StringBuffer。
+
+	容器与数组的存取区别，容器一旦取出元素则是全部取出，而数组可以通过遍历单个取出元素。

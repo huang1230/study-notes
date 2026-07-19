@@ -1,0 +1,60 @@
+
+throw和throws的区别：
+
+
+	1、throws使用在函数上	
+
+	因为throws是事先声明异常类，在编译前事先做出异常处理操作，让程序可以避免运行时没有做出异常处理操作而中断。
+
+	   throw使用在函数内
+
+	因为throw是抛出异常对象，用作于函数内对异常的健壮性判断。
+	
+
+	2、throws抛出的是异常类，可以抛出多个，用逗号隔开
+
+	因为我们可能自定义多个Exception下的异常类。
+
+	   throw抛出的是异常对象
+
+	因为在函数体中，throw抛出异常对象是让其进行异常处理操作。
+
+throws/throw使用代码举例：
+
+public class Exception1 {
+
+	public static void main(String[] args) throws FushuException {
+		Animal.data("1", 1, -1);//调用者决定运行时异常
+		
+	}
+}
+
+class NullPointerException extends RuntimeException{//继承了RuntimeException体系，所以不需要声明
+
+	private static final long serialVersionUID = 1L;
+	public NullPointerException(String s){
+		super(s);
+	}
+}
+class FushuException extends Exception{//继承了RuntimeException体系，需要声明
+
+	private static final long serialVersionUID = 1L;
+	public FushuException(String s){
+		super(s);
+	}
+	
+}
+class Animal{
+	public static void data(String s ,int a,int c)throws FushuException//声明时不需要加构造方法
+	{
+		if(s==null){
+			throw new NullPointerException("空指针异常");//此异常可继承Exception进行声明，但是没意义
+		}
+		if(a<0 | c<0 || a<0 && c<0){//a,c其中一个为负数，或者a,c同时为负数
+			throw new FushuException("数值不能为负数");
+		}
+		//若程序执行正常，没有触发异常，则继续执行方法体内容
+		int b =a+c;
+		System.out.println(b);
+	}
+}

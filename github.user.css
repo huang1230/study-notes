@@ -1,0 +1,71 @@
+/* 行内代码块 */
+code {
+  padding: 3px 5px;
+  border-radius: 3px;
+  filter: invert(2%);
+}
+
+/* 提示块 */
+blockquote {
+  /* border-left: 4px solid #dfe2e5; */
+  padding: 0 15px;
+  /* color: #777777e6; */
+  color: #636363e6;
+  /* border-inline-start: 4px solid rgb(98, 121, 253); */
+  border-inline-start: none;
+  border-radius: 0;
+  padding-top: 8px;
+  padding-bottom: 8px;
+  background: rgba(248, 248, 251, 0.85);
+  border: 1px dashed rgb(98, 121, 253);
+  /* background: transparent; */
+}
+
+/* 标题 */
+h1,
+h2,
+h3,
+h4,
+h5,
+h5,
+h6 {
+  /* border-inline-start: 4px solid rgb(98, 121, 253); */
+  /* padding: 3px 9px; */
+}
+
+h1 {
+  font-size: 38px;
+}
+
+h2 {
+  font-size: 30px;
+}
+
+h3 {
+  font-size: 25px;
+}
+
+h4 {
+  font-size: 22px;
+}
+
+h5 {
+  font-size: 18px;
+}
+
+h6 {
+  font-size: 16px;
+}
+
+/* 表格 */
+table td {
+  font-size: 14px;
+}
+
+table tr th {
+  font-size: 15px;
+}
+
+em span {
+  color: rgb(106, 124, 217);
+}

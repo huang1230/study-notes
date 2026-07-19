@@ -1,0 +1,16 @@
+
+	·ArrayList集合的特有方法;
+
+		protected  void removeRange(int fromIndex, int toIndex) 
+
+         	 移除列表中索引在 fromIndex（包括）和 toIndex（不包括）之间的所有元素。 
+
+	此集合当中的contains()方法是用于比较两个元素是否相同，但是其实此方法判断元素内容是否相同的依据还是equals()方
+
+法，也就是说contains()方法调用的还是Object类的equals()方法去判断两个元素内容，而不会判断元素的哈希值是否相同，由此可
+
+以发现想要让ArrayList集合也避免重复元素，还是要自定义覆写Object类的equals()方法，否则此集合判断存储相同元素的依据还
+
+会是Object类的equals()。由此可以发现，HashSet判断元素走的是hashCode()【判断哈希值】与equals()【判断元素内容是否相同
+
+】，而ArrayList集合只会走equals()方法，不会去判断哈希值，remove()方法也是如此。

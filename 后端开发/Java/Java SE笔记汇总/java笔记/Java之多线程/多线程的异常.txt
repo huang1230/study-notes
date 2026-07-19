@@ -1,0 +1,26 @@
+线程异常：
+
+	实现了Runnable接口的子类，其中的run()方法不能抛异常，因为Rnnable接口当中并没有抛出异常，必须是Thread类调用了
+
+某个方法后才能抛异常，并且抛的也是Thread类中方法的异常
+
+InterruptedException：
+
+	当线程在活动之前或活动期间处于正在等待、休眠或占用状态且该线程被中断时，抛出该异常。有时候，一种方法可能希望
+
+测试当前线程是否已被中断，如果已被中断，则立即抛出此异常
+
+IllegalArgumentException：
+
+	抛出的异常表明向方法传递了一个不合法或不正确的参数。 
+
+IllegalThreadStateException：
+
+	指示线程没有处于请求操作所要求的适当状态时抛出的异常。例如，请参见 Thread 类中的 suspend 和 resume 方法。 
+
+IllegalMonitorStateException：
+
+    抛出的异常表明某一线程已经试图等待对象的监视器，或者试图通知其他正在等待对象的监视器而本身没有指定监视器的线程。 
+
+
+
