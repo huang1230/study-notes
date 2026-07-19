@@ -2486,8 +2486,8 @@ cos.putObject(
 <script>
 import COS from 'cos-js-sdk-v5'
 const cos = new COS({
-  SecretId: 'AKIDNXR8bpeSF1JL8EyZopxRfdHgqGUeuEn8',
-  SecretKey: 'HJ9mAbQEn7jgjY9swEI6yAamk7MN8hty'
+  SecretId: 'xxx',
+  SecretKey: 'xxx'
 })
 export default {
   name: 'UploadImg',
