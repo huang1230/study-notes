@@ -171,6 +171,19 @@ async def get_cookies(request: Request):
     # 获取 Cookie 的 Key-Value 键值对
     for key, value in request.cookies.items():
         print(f"{key}: {value}")
+        
+        
+    # 手动设置一个普通 Cookie（不是 session）
+    response.set_cookie(
+        key="theme",                    # Cookie 名称
+        value="dark",                   # Cookie 值
+        max_age=3600,                   # 1小时后过期
+        path="/",
+        domain=None,
+        secure=False,
+        httponly=False,                 # 允许 JavaScript 访问
+        samesite="lax"
+    )
 
     '''
     token: XmpjpqQmpAazkosw
@@ -183,6 +196,382 @@ async def get_cookies(request: Request):
 
     ...
 ```
+
+#### `session` 会话
+
+FastAPI 本身默认不开启基于 Cookie 的 Session 机制，需要显式添加 Starlette 的 `SessionMiddleware` 中间件。
+
+##### `SessionMiddleware` 中间件注入
+
+###### 安装 `itsdangerous` 依赖
+
+首先需要安装 `itsdangerous` 库（用于**加密签名 session**）：
+
+```bash
+$pip install itsdangerous
+```
+
+> **注意**：如果使用 `SessionMiddleware`，`itsdangerous` 是必需依赖，用于对 session 数据进行签名。
+
+###### 注入 FastAPI 实例
+
+在创建 FastAPI 实例（`app = FastAPI()`）后，添加 `SessionMiddleware` 并配置 `secret_key` 即可：
+
+```python
+from fastapi import FastAPI, Request
+from starlette.middleware.sessions import SessionMiddleware
+import secrets
+
+app = FastAPI()
+
+# 生成一个安全的密钥（生产环境请使用环境变量）
+SECRET_KEY = secrets.token_hex(32)  # 或使用固定字符串
+
+# 添加 SessionMiddleware
+app.add_middleware(
+    SessionMiddleware,
+    secret_key=SECRET_KEY,  # 必需：用于签名 cookie
+    session_cookie="session",       # cookie 名称
+    max_age=14 * 24 * 3600,        # 最大年龄（秒），默认 14 天
+    path="/",                       # cookie 路径
+    domain=None,                    # cookie 域名
+    secure=False,                   # 是否仅通过 HTTPS 传输，生产环境建议设为 True
+    httponly=True,                  # 是否禁止 JavaScript 访问
+    samesite="lax",                 # SameSite 策略: "strict", "lax", "none"
+)
+
+@app.get("/")
+async def root(request: Request):
+    # 现在可以访问 request.session
+    request.session["user_id"] = 123
+    return {"message": "Session set"}
+
+@app.get("/get-session")
+async def get_session(request: Request):
+    user_id = request.session.get("user_id")
+    return {"user_id": user_id}
+```
+
+###### `SESSION_SECRET_KEY` 密钥
+
+- `SESSION_SECRET_KEY` 是一个用于**加密签名**的密钥字符串。
+
+核心作用是**确保 Session 数据在客户端（浏览器 cookie）存储时不被篡改**。
+
+格式要求：
+
+- **类型**：字符串（String）
+- **长度**：至少 32 字符（256位），推荐 64 字符以上
+- **字符集**：可以使用字母、数字、特殊字符
+- **不能是**：空字符串、简单的单词（如 "password"）、常见的密码
+
+```python
+# ✅ 好的密钥示例
+SECRET_KEY = "django-insecure-7v&n!x9q@k#m$p_l*W3R%T^Y5U(I)O{"
+SECRET_KEY = "x9K#mP2$vL8@nQ5&wR3!tY7*uE4^zC6"
+SECRET_KEY = "a8f9c2d1e3b4a5c6d7e8f9a0b1c2d3e4f5g6h7i8j9k0l1m2"
+
+# ❌ 不好的密钥示例（不安全）
+SECRET_KEY = "password"          # 太简单
+SECRET_KEY = "123456"            # 纯数字
+SECRET_KEY = "secret"            # 常见单词
+SECRET_KEY = "my_app_secret"     # 太短
+```
+
+使用示例：
+
+```python
+import os
+import secrets
+
+# 方式1：硬编码（仅用于开发测试）
+SECRET_KEY = "dev-secret-key-12345-abcde"  # ❌ 不要用于生产
+
+# 方式2：自动生成（每次重启变化，不推荐）
+SECRET_KEY = secrets.token_hex(32)
+
+# 方式3：从环境变量读取（推荐）
+SECRET_KEY = os.getenv("SESSION_SECRET_KEY", secrets.token_hex(32))
+
+# 方式4：从 .env 文件读取
+from dotenv import load_dotenv
+load_dotenv()
+SECRET_KEY = os.getenv("SESSION_SECRET_KEY")
+
+app.add_middleware(
+    SessionMiddleware,
+    secret_key=SECRET_KEY,
+    # ... 其他配置
+)
+```
+
+###### 生产环境最佳实践
+
+`.env` 环境变量配置：
+
+```ini
+# .env
+SESSION_SECRET_KEY=x9K#mP2$vL8@nQ5&wR3!tY7*uE4^zC6-aB1cD2eF3gH4iJ5kL6mN7oP8qR9sT0uV
+```
+
+从代码中读取：
+
+```python
+import os
+from dotenv import load_dotenv
+
+load_dotenv()
+
+SECRET_KEY = os.getenv("SESSION_SECRET_KEY")
+if not SECRET_KEY:
+    raise ValueError("SESSION_SECRET_KEY environment variable not set")
+```
+
+不同环境使用不同密钥：
+
+```python
+import os
+import secrets
+
+ENVIRONMENT = os.getenv("ENVIRONMENT", "development")
+
+if ENVIRONMENT == "production":
+    SECRET_KEY = os.getenv("SESSION_SECRET_KEY")
+    if not SECRET_KEY:
+        raise ValueError("SESSION_SECRET_KEY must be set in production")
+else:
+    # 开发环境自动生成
+    SECRET_KEY = os.getenv("SESSION_SECRET_KEY", secrets.token_hex(32))
+    print(f"⚠️  Development mode using key: {SECRET_KEY}")
+```
+
+###### 工作原理（自动注入 Cookie）
+
+当配置了 `SessionMiddleware` 后：
+
+1. **第一次访问**：浏览器发送请求时没有 session cookie
+2. **设置 session 数据**：当你写入 `request.session["key"] = "value"`
+3. **自动创建 Cookie**：中间件在响应时自动创建 `Set-Cookie` 响应头
+4. **后续请求**：浏览器自动携带这个 Cookie，中间件解析并填充 `request.session`
+
+> - **存：`request.session[''] = xxx`**
+> - **取：`request.session.get()`**
+
+```python
+from fastapi import FastAPI, Request
+from starlette.middleware.sessions import SessionMiddleware
+
+app = FastAPI()
+app.add_middleware(
+    SessionMiddleware,
+    secret_key="your-secret-key",
+    session_cookie="session",          # Cookie 名称（默认）
+    max_age=14 * 24 * 3600,           # 过期时间：14天
+    path="/",                          # 作用于整个网站
+    domain=None,                       # 当前域名
+    httponly=True,                     # 禁止 JavaScript 访问
+    secure=False,                      # 开发环境不强制 HTTPS
+    samesite="lax",                   # 跨站请求策略
+)
+
+@app.post("/login")
+async def login(request: Request):
+    # 1. 设置 session 数据
+    request.session["user_id"] = 123
+    request.session["username"] = "john"
+    
+    # 2. 中间件会自动在响应中添加 Set-Cookie 头
+    # 3. 浏览器收到响应后自动保存 Cookie
+    return {"message": "Login successful"}
+
+@app.get("/profile")
+async def profile(request: Request):
+    # 4. 后续请求浏览器自动携带 Cookie
+    # 5. 中间件自动解析并填充 request.session
+    user_id = request.session.get("user_id")
+    return {"user_id": user_id}
+```
+
+实际生产的 HTTP 响应头：
+
+```ini
+HTTP/1.1 200 OK
+Content-Type: application/json
+Set-Cookie: session=eyJ1c2VyX2lkIjoxMjN9; Path=/; HttpOnly; Max-Age=1209600; SameSite=Lax
+```
+
+##### Session 过期时间刷新机制
+
+###### 基本原理
+
+Session 的过期时间由两个因素决定：
+
+1. **`max_age`**：创建时设置的固定过期时间（绝对值）
+2. **访问时刷新**：每次请求可以重置过期时间（相对值）
+
+默认情况下，`SessionMiddleware` **不会自动刷新**过期时间。需要**手动实现刷新逻辑**。
+
+```python
+from fastapi import FastAPI, Request, Response
+from starlette.middleware.sessions import SessionMiddleware
+from datetime import datetime, timedelta
+from typing import Optional
+import secrets
+import time
+
+app = FastAPI()
+
+# 配置
+SESSION_MAX_AGE = 3600  # 1小时
+REFRESH_THRESHOLD = 300  # 5分钟刷新一次
+
+SECRET_KEY = secrets.token_hex(32)
+app.add_middleware(
+    SessionMiddleware,
+    secret_key=SECRET_KEY,
+    session_cookie="session",
+    max_age=SESSION_MAX_AGE,
+    httponly=True,
+    samesite="lax"
+)
+
+def refresh_session_cookie(request: Request, response: Response, max_age: Optional[int] = None):
+    """刷新 session cookie 的过期时间"""
+    if request.session.get("user_id"):  # 只对登录用户刷新
+        max_age = max_age or SESSION_MAX_AGE
+        response.set_cookie(
+            key="session",
+            value=request.cookies.get("session", ""),
+            max_age=max_age,
+            httponly=True,
+            samesite="lax",
+            path="/"
+        )
+        return True
+    return False
+
+# 全局中间件：智能刷新
+@app.middleware("http")
+async def session_refresh_middleware(request: Request, call_next):
+    # 处理请求
+    response = await call_next(request)
+    
+    # 检查是否需要刷新（只对受保护的路由）
+    if request.url.path.startswith("/api") or request.url.path.startswith("/protected"):
+        # 检查最后活动时间
+        last_activity = request.session.get("last_activity")
+        now = datetime.now()
+        
+        if last_activity:
+            last_time = datetime.fromisoformat(last_activity)
+            time_diff = (now - last_time).total_seconds()
+            
+            # 如果超过刷新阈值，刷新 session
+            if time_diff > REFRESH_THRESHOLD:
+                request.session["last_activity"] = now.isoformat()
+                refresh_session_cookie(request, response)
+        else:
+            # 首次设置活动时间
+            if request.session.get("user_id"):
+                request.session["last_activity"] = now.isoformat()
+    
+    return response
+
+# API 路由
+@app.post("/login")
+async def login(request: Request, response: Response, username: str):
+    # 登录逻辑
+    request.session["user_id"] = 1
+    request.session["username"] = username
+    request.session["last_activity"] = datetime.now().isoformat()
+    request.session["login_time"] = datetime.now().isoformat()
+    
+    # Session cookie 会自动创建
+    return {"message": "Logged in"}
+
+@app.get("/protected/dashboard")
+async def dashboard(request: Request):
+    # session 会自动刷新（由中间件处理）
+    user_id = request.session.get("user_id")
+    if not user_id:
+        return {"error": "Unauthorized"}
+    
+    return {
+        "user_id": user_id,
+        "last_activity": request.session.get("last_activity"),
+        "session_age": (datetime.now() - datetime.fromisoformat(
+            request.session.get("login_time")
+        )).total_seconds()
+    }
+
+@app.post("/logout")
+async def logout(request: Request, response: Response):
+    # 清除 session
+    request.session.clear()
+    # 删除 cookie
+    response.delete_cookie("session")
+    return {"message": "Logged out"}
+
+@app.get("/session-info")
+async def session_info(request: Request):
+    """查看 session 信息（调试用）"""
+    return {
+        "session_data": dict(request.session),
+        "cookie_present": "session" in request.cookies,
+        "last_activity": request.session.get("last_activity"),
+        "time_until_expiry": SESSION_MAX_AGE - (
+            (datetime.now() - datetime.fromisoformat(
+                request.session.get("last_activity", datetime.now().isoformat())
+            )).total_seconds()
+        ) if request.session.get("last_activity") else None
+    }
+```
+
+##### 其他方案（JWT/Redis）
+
+如果需要更强大的 session 功能，可以考虑：
+
+1. **JWT (JSON Web Tokens)**：无状态认证，适合分布式系统
+
+   ```bash
+   $pip install python-jose
+   ```
+
+2. **Redis 存储 session**：共享 session，适合多服务器部署
+
+   ```bash
+   $pip install redis aioredis
+   ```
+
+3. **使用第三方库**：
+
+   - `fastapi-sessions`：功能更丰富的 session 管理
+   - `authlib`：完整的 OAuth2 和 OpenID Connect 支持
+
+##### Session vs 普通 Cookie 对比
+
+| 特性         | Session Cookie（自动管理）       | 普通 Cookie（手动管理）          |
+| :----------- | :------------------------------- | :------------------------------- |
+| **存储位置** | 服务端内存/数据库 + 客户端加密ID | 纯客户端存储                     |
+| **创建方式** | 自动（写入 session 时）          | 手动调用 `response.set_cookie()` |
+| **数据大小** | 无限制（服务端存储）             | 4KB 限制                         |
+| **安全性**   | 高（敏感数据在服务端）           | 低（数据在客户端可见）           |
+| **使用场景** | 用户登录状态、权限               | 主题偏好、临时设置               |
+
+##### 总结
+
+配置了 `SessionMiddleware` 后：
+
+1. **Cookie 自动创建**：写入 `request.session` 时自动生成
+2. **不需要手动管理**：中间件处理所有 cookie 细节
+3. **可以混合使用**：session cookie + 普通 cookie 共存
+4. **完全自动化**：浏览器自动携带 cookie，中间件自动解析
+
+**核心原则**：
+
+- ✅ 用 `request.session` 存储用户状态（自动管理 cookie）
+- ✅ 用 `response.set_cookie()` 存储非敏感偏好（手动管理）
+- ❌ 不要手动修改 session cookie 的 Set-Cookie 头
 
 ### 请求体
 

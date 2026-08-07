@@ -1049,3 +1049,92 @@ if __name__ == '__main__':
     # log_config：以 Log 日志模式启动应用
 ```
 
+## 自定义异常处理类
+
+```python
+# 全局业务异常处理模块
+# 通过 FastAPI 的 HTTPException 类用于捕获全局异常并返回统一的 JSONResponse 响应格式
+from fastapi import FastAPI, HTTPException, Request, status
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from loguru import logger
+
+
+# ------------------ 自定义业务异常类 ------------------
+class NotFoundException(HTTPException):
+    """资源未找到异常"""
+
+    def __init__(self, detail: str = "Resource not found"):
+        super().__init__(status_code=status.HTTP_404_NOT_FOUND, detail=detail)
+
+
+class ForbiddenException(HTTPException):
+    """无权限访问异常"""
+
+    def __init__(self, detail: str = "Access forbidden"):
+        super().__init__(status_code=status.HTTP_403_FORBIDDEN, detail=detail)
+
+
+class UnauthorizedException(HTTPException):
+    """未授权异常"""
+
+    def __init__(self, detail: str = "Unauthorized access"):
+        super().__init__(status_code=status.HTTP_401_UNAUTHORIZED, detail=detail)
+
+
+class BadRequestException(HTTPException):
+    """请求参数错误异常"""
+
+    def __init__(self, detail: str = "Bad request"):
+        super().__init__(status_code=status.HTTP_400_BAD_REQUEST, detail=detail)
+
+
+class AlreadyExistsException(HTTPException):
+    """资源已存在异常"""
+
+    def __init__(self, detail: str = "Resource already exists"):
+        super().__init__(status_code=status.HTTP_409_CONFLICT, detail=detail)
+
+
+# ------------------ 422 RequestValidationError 参数校验异常 ------------------
+# 统一处理或美化，当客户端提交的请求体/参数不符合校验规则时，返回的错误响应数据
+async def validation_exception_handler(
+    request: Request, exc: RequestValidationError
+) -> JSONResponse:
+    # 显式断言或类型检查，兼顾运行时与静态分析
+    assert isinstance(exc, RequestValidationError)
+
+    # exc.errors() 包含了所有的错误信息，可以将其简化
+    errors = [{"field": err["loc"][-1], "msg": err["msg"]} for err in exc.errors()]
+
+    # 返回统一的 JSONResponse 响应格式
+    return JSONResponse(
+        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+        content={
+            "code": status.HTTP_422_UNPROCESSABLE_CONTENT,
+            "message": errors,
+        },
+    )
+
+
+# 使用 FastAPI 的 add_exception_handler 函数注册全局异常处理器
+def register_validation_exception_handler(app: FastAPI) -> None:
+    app.add_exception_handler(RequestValidationError, validation_exception_handler)  # type: ignore
+
+
+# ------------------ Exception 全局兜底异常 ------------------
+async def global_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+    # 记录异常日志（请求路径 + 异常信息）
+    logger.exception(f"Unhandled exception at {request.url.path}: {exc}")
+    # 返回统一的 JSONResponse 响应格式
+    return JSONResponse(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        content={"detail", "Internal server error"},
+    )
+
+
+# 使用 FastAPI 的 add_exception_handler 函数注册全局异常处理器
+def register_exception_handler(app: FastAPI) -> None:
+    app.add_exception_handler(Exception, global_exception_handler)
+```
+

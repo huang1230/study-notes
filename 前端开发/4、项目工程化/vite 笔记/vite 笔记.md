@@ -149,7 +149,7 @@ $npm create vite@latest
 $yarn create vite
 ```
 
-> **`npm/year create`该命令内部会先全局安装 `create-vite` 脚手架，再通过 `create-vite` 脚手架来初始化 `vite` 项目**。
+> **`npm/year create` 该命令内部会先全局安装 `create-vite` 脚手架，再通过 `create-vite` 脚手架来初始化 `vite` 项目**。
 
 #### create-vite 脚手架
 

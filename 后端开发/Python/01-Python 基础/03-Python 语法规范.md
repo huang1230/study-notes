@@ -642,6 +642,21 @@ Cursor 支持通过**`black`** 和 **`autopep8`** 依赖包 和相应的 **IDE �
 
 <img src="media/Cursor 配置自动代码格式化.png" style="zoom: 67%;" />
 
+`.vscode/settings.json`：针对 IDE
+
+```json
+{
+  "[python]": {
+    "editor.formatOnSave": true, // 保存时自动格式化
+    "editor.codeActionsOnSave": {
+      "source.fixAll.ruff": "explicit", // 保存时自动修复所有规则（包括排序）
+      "source.organizeImports.ruff": "explicit" // 保存时自动整理 import
+    }
+  },
+  "ruff.enable": true
+}
+```
+
 ### # 注释
 
 **注释** 是代码中用于解释说明的文字，**不会被 Python 解释器执行**。

@@ -100,7 +100,7 @@ fastapi-project
 
 2. **每个包（模块）都有自己的路由、模式、模型**等。
    1. `router.py` - 每个模块的核心，包含所有**路由端点**
-   2. `schemas.py` - 用于**pydantic模型**
+   2. `schemas.py` - 用于**pydantic模型（创建模型、更新模型、输出模型、查询模型...）**
    3. `models.py` - 用于**数据库模型**
    4. `service.py` - **模块特定的业务逻辑**
    5. `dependencies.py` - **路由依赖项**
@@ -115,6 +115,8 @@ from src.auth import constants as auth_constants
 from src.notifications import service as notification_service
 from src.posts.constants import ErrorCode as PostsErrorCode  # 以防每个包的constants模块中都有标准的ErrorCode
 ```
+
+
 
 ## 异步路由
 
@@ -828,97 +830,5 @@ async def test_create_post(client: AsyncClient):
 
 除非你有同步数据库连接（抱歉？）或者不打算编写集成测试。
 
-### 使用ruff
 
-有了代码检查工具，你可以忘记代码格式化，专注于编写业务逻辑。
-
-[Ruff](https://github.com/astral-sh/ruff)是一个“速度极快”的新代码检查工具，它替代了black、autoflake、isort，并支持600多个检查规则。
-
-使用pre-commit钩子是一种流行的最佳实践，但对我们来说，只使用脚本就足够了。
-
-```bash
-#!/bin/sh -e
-set -x
-
-ruff check --fix src
-ruff format src
-```
-
-## `TestClient` + Pytest 测试API接口
-
-FastAPI 提供了一个 `testclient.TestClient` 模块类。
-
-### 核心作用
-
-- `TestClient` 底层基于 `httpx`，可以在**不真正启动本地服务器的情况下**，**快速模拟 HTTP 请求**。
-
-#### 构建共享 Session
-
-在编写测试之前，最优雅的方式是利用 Pytest 的 `@pytest.fixture` 固件工具来初始化客户端。这样就不需要在每个测试函数里都重复写实例化的代码。
-
-通常在测试目录下创建一个 `conftest.py` 文件：
-
-```python
-from fastapi.testclient import TestClient
-from src.main import app
-import pytest
-
-
-# Session 会话层级：整个测试过程只创建一次，在测试开始时创建，在测试结束时销毁
-@pytest.fixture(scope="module")
-def client():
-    """创建一个可在整个模块中复用的 TestClient 实例"""
-
-    # 导出一个 client 会话对象
-    with TestClient(app) as c:
-        yield c
-```
-
-#### 核心测试用例编写
-
-在 `test_main.py`（或者其他以 `test_` 开头的文件）中编写具体的接口测试。
-
-`TestClient` 包含了最常用的 **GET、POST（带 JSON）、路径参数、异常处理** 以及 **数据驱动测试（参数化）**。
-
-```python
-# 测试 src/dish 模块的 API 接口
-BASE_URL = "/dishes"
-
-
-# 测试用例
-def test_get_all_dishes(client):
-    response = client.get(f"{BASE_URL}/")
-    print("测试获取所有菜品")
-
-    assert response.status_code == 200
-    assert len(response.json()) > 0
-
-
-def test_get_dish_by_id(client):
-    response = client.get(f"{BASE_URL}/3")
-    print("测试获取指定菜品")
-
-    print(response.json())
-    # {'code': 200, 'message': '获取菜品数据成功', 'data': [...]}
-
-    assert response.status_code == 200
-    assert response.json()["data"]["id"] == 3
-
-
-def test_patch_dish_by_name(client):
-    # json: 传递的 body 请求体数据
-    response = client.patch(f"{BASE_URL}/update-dish/3", json={"name": "测试菜品"})
-    print("测试获取指定菜品")
-
-    print(response.json())
-    # {'code': 200, 'message': '获取菜品数据成功', 'data': [...]}
-
-    assert response.status_code == 200
-```
-
-执行：
-
-```sh
-$pytest -vs --cov
-```
 

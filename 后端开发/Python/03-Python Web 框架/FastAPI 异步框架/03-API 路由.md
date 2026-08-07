@@ -495,5 +495,85 @@ if __name__ == '__main__':
 
 ##### API 接口文档（Swagger UI）
 
-![](C:/Users/win/Desktop/学习笔记体系/AI Agent/Python/03-Python Web 框架/FastAPI 异步框架/media/APIRouter 路由分发的 Swagger UI 接口文档.png)
+![](media/APIRouter 路由分发的 Swagger UI 接口文档.png)
 
+## 路由匹配优先级机制（由上往下）
+
+FastAPI 采用的是 **由上到下（顺序敏感）** 的路由匹配机制。
+
+简而言之：**当一个 HTTP 请求进入 FastAPI 时，框架会按照你在代码中定义路由的绝对顺序，从上到下逐个匹配。一旦找到第一个匹配项（HTTP 方法 + 路径模式都吻合），就会立即进入该视图函数执行，并停止后续匹配。**
+
+这一机制最容易引发的“坑”，就是**具体路径**与**带路径参数的动态路径**之间的顺序问题。
+
+### 典型踩坑场景：静态路径 vs 动态路径
+
+假设你的用户模块里有两个接口：
+
+1. 获取当前登录用户的个人信息：`/users/me`
+2. 根据 ID 查询任意用户信息：`/users/{user_id}`
+
+#### ❌ 错误示范：把动态路径写在上面
+
+```python
+from fastapi import APIRouter
+
+router = APIRouter()
+
+# 1. 动态路由放在了上面
+@router.get("/users/{user_id}")
+async def get_user_by_id(user_id: str):
+    return {"message": f"查询用户 ID: {user_id}"}
+
+# 2. 静态路由放在了下面
+@router.get("/users/me")
+async def get_current_user():
+    return {"message": "当前登录用户的信息"}
+```
+
+**发生了什么？** 当客户端发起请求 `GET /users/me` 时：
+
+1. FastAPI 从上往下匹配，首先遇到了第一个路由 `/users/{user_id}`。
+2. FastAPI 发现路由结构符合，于是把字符串 `"me"` 直接当作路径参数 `user_id` 填了进去（即 `user_id = "me"`）。
+3. 请求直接进入了 `get_user_by_id` 函数，下面的 `get_current_user` **永远无法被执行到**！如果你的 `user_id` 在 Pydantic 中要求为 `int`，此时还会抛出 `422 Unprocessable Entity` 类型校验失败异常。
+
+#### ✅ 正确示范：更具体的（静态）路径写在上面
+
+```python
+from fastapi import APIRouter
+
+router = APIRouter()
+
+# 1. 优先匹配具体的静态路径
+@router.get("/users/me")
+async def get_current_user():
+    return {"message": "当前登录用户的信息"}
+
+# 2. 通用的动态参数路径放在下面兜底
+@router.get("/users/{user_id}")
+async def get_user_by_id(user_id: int):
+    return {"message": f"查询用户 ID: {user_id}"}
+```
+
+**此时的执行逻辑：**
+
+- 请求 `GET /users/me` -> 优先匹配到第一行，精确命中 `get_current_user`，结束匹配。
+- 请求 `GET /users/123` -> 第一行不匹配，继续往下走，命中第二行 `get_user_by_id`（`user_id = 123`）。
+
+### 多 Router 注册时的匹配顺序（`include_router`）
+
+当你使用 `app.include_router()` 或在子路由层级嵌套引入时，**注册 Router 的顺序**同样决定了全局匹配顺序。
+
+```python
+# main.py
+app.include_router(auth_router)  # 优先匹配 auth_router 内部的全部路径
+app.include_router(user_router)  # 其次匹配 user_router
+app.include_router(admin_router) # 最后匹配 admin_router
+```
+
+FastAPI 在内部展开所有路由时，本质上是将所有 Router 里的 Endpoint 按引入顺序展开为一个**扁平的路由列表（Route List）**，然后再严格自上而下匹配。
+
+### 最佳实践总结
+
+1. **先特殊，后通用**：具体/静态路径（如 `/me`、`/export`、`/search`）一定要定义在动态参数路径（如 `/{id}`）之前。
+2. **注意 Router 引入顺序**：在 `main.py` 或总路由入口中，将优先级高的、具体的 Router 优先 `include_router`。
+3. **善用路径前缀**：为不同的业务模块划分不同的 `prefix`（如 `/api/v1/auth` vs `/api/v1/users`），从根源上减少路径交叉重叠的风险。

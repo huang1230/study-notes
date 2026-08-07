@@ -182,7 +182,7 @@ Docker 换了个思路：**它不仅打包代码，连同应用运行所需的�
 
 <img src="media/Docker 的架构设计.png" style="zoom: 50%;" />
 
-核心要点：**”容器“** 本质上还是一个**特殊的进程**，但是当我们**进入容器内部**时，看起来就像是**一个独立的操作系统**
+核心要点：**”容器“** 本质上还是一个**特殊的进程**，但是当我们**进入容器内部**时，看起来就像是**一个独立的操作系统**。
 
 #### Docker 镜像（Image）
 
@@ -478,6 +478,13 @@ $docker -d -p 8080:80 nginx
 表示：当**外部（宿主机）访问 8080 端口时会映射转发到 Docker 容器的 80 端口**。
 
 例如：浏览器输入 http://localhost:8080/，实际访问端口是 http://localhost:80/
+
+```sh
+$docker -d -p 6379:6379 --name redis-default
+$docker -d -p 6377:6379 --name redis-study
+```
+
+<img src="media/Docker 的端口映射.png" style="zoom:55%;" />
 
 ****
 
@@ -1320,6 +1327,14 @@ $ vim index.html
 
 表示：进入 `my_nginx` Docker 容器内部（Linux 子系统），并使用 Linux 命令修改了 `/usr/share/nginx/html/index.html` 文件
 
+### docker rename 重命名容器
+
+核心作用：将现有的 Docker 容器名称改成一个新名称。
+
+```sh
+$docker rename <旧容器名或容器ID> <新容器名>
+```
+
 ## Docker 卷（Volume / Mounts）
 
 Docker 引入挂载卷（Volumes / Mounts）的核心原因：**因为 Docker 容器默认是“临时”的，而数据往往需要“永久”保存。**
@@ -1332,14 +1347,18 @@ Docker 引入挂载卷（Volumes / Mounts）的核心原因：**因为 Docker �
 
 核心概念：**volume 卷**是用于**持久化数据的文件系统**，可以**将数据和应用程序分离，便于管理**，可以**在容器之间共享和重用**。同时 volume 卷可以用于**数据的备份和恢复**。
 
+> [!IMPORTANT]
+>
+> 核心要点：**挂载了 `volume` 具名卷持久化的 Docker 容器**，**即使被意外清理，只要再次 `docker run` 创建容器时绑定挂载在同一个 `volume` 具名卷就能恢复数据！**
+
 #### 主要挂载方式
 
 在实际使用中，主要使用以下两种挂载方式：
 
 | **挂载类型**               | 相关命令                                                     | **宿主机路径**                                            | **特点与适用场景**                                           |
 | -------------------------- | ------------------------------------------------------------ | --------------------------------------------------------- | ------------------------------------------------------------ |
-| **匿名/具名卷 (Volumes)**  | **`docker volume create {volume 卷名}` <br />+<br />`docker run -v {volume 卷名}:{容器内目录}`** | 由 Docker 自动管理<br />（`/var/lib/docker/volumes/` 下） | **生产环境首选、安全**。<br />不受宿主机操作系统目录结构的影响 |
-| **绑定挂载 (Bind Mounts)** | **`docker run -v {宿主机目录}:{容器内目录}`**                | 由用户手动指定（如 `/User/project/code`）                 | **开发环境首选、快捷。** <br />**容器可以直接访问宿主机的任意文件** |
+| **匿名/具名卷 (Volumes)**  | **`docker volume create {volume 卷名}` <br />+<br />`docker run -v {volume 卷名}:{容器内 Linux 目录}`** | 由 Docker 自动管理<br />（`/var/lib/docker/volumes/` 下） | **生产环境首选、安全**。<br />不受宿主机操作系统目录结构的影响 |
+| **绑定挂载 (Bind Mounts)** | **`docker run -v {宿主机目录}:{容器内 Linux 目录}`**         | 由用户手动指定（如 `/User/project/code`）                 | **开发环境首选、快捷。** <br />**容器可以直接访问宿主机的任意文件** |
 
 ##### 核心区别
 
@@ -1450,7 +1469,19 @@ $docker volume inspect mongo_test
 ]
 ```
 
+##### Windows 宿主机查看位置
 
+在 Windows 系统上，这个路径**不能直接在文件资源管理器里找到**。`/var/lib/docker/volumes/...` 是 Docker 基于 Linux 的“视角”显示的路径，在 Windows 上它实际上被隐藏起来了。
+
+如果是 Docker Desktop 并开启了 WSL2 后端，数据通常会存放在一个网络共享路径下。
+
+1. 打开一个**文件资源管理器**窗口
+
+2. 在顶部的地址栏里输入 `\\wsl$\` 然后按回车
+
+3. 在这里，可能会看到类似 `docker-desktop` 或 `docker-desktop-data` 的文件夹。
+
+   依次点进去，一般能在类似 `version-pack-data\community\docker\volumes\` 或 `mnt\docker-desktop-disk\data\docker\volumes\` 的路径下找到名为 `redis-data` 的文件夹。
 
 #### list 列出所有创建的卷
 

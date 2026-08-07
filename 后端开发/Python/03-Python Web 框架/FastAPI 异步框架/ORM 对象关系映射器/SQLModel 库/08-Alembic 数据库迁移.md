@@ -892,6 +892,74 @@ DATABASE_URL=postgresql+psycopg2://xxx:xxx@localhost:5432/xxx
 
 然后把这一切打包准备好，交给 Alembic 的核心引擎去执行迁移。
 
+#### 自定义 Schema 检索
+
+> [!IMPORTANT]
+>
+> 核心要点：Alembic 默认情况下**只会检查 `public` Schema**！
+>
+> 所以当出现 `alembic revision ...` 生成的脚本文件充满了 `create_table()` 时，大概率是因为 Alembic 去 `public` Schema 模式下找了，但我们定义的表是放在其他 Schema 模式的，所以就会重复建表。
+
+##### 解决方案
+
+假设有一张表是 `mpass` 模式下的：
+
+```python
+class User(SQLModel, table=True):
+    __tablename__: ClassVar[str] = "users"
+
+    ...
+
+    __table_args__ = (
+        {"extend_existing": True, "schema": "mpass", "comment": "用户表"},
+    )
+
+```
+
+在 `env.py` 文件中，添加如下配置：
+
+```python
+def include_name(name, type_, parent_names):
+    if type_ == "schema":
+        # 只让 Alembic 扫描 what2eat 这个 schema（以及默认的 public，如果不写 public，Alembic 只扫 what2eat）
+        return name in ["mpass", "public"]
+    	# 后续再有其他自定义 Schema 模式要扫描，则加入该数组即可！
+    return True
+
+
+def run_migrations_offline() -> None: # 离线模式
+    ...
+    
+    url = config.get_main_option("sqlalchemy.url")
+    context.configure(
+        url=url,
+        target_metadata=target_metadata,
+        literal_binds=True,
+        dialect_opts={"paramstyle": "named"},
+        include_schemas=True,  # <--- 开启 Schema 扫描
+        include_name=include_name,  # <--- 指定具体扫描哪些 Schema
+    )
+    
+	...
+
+def run_migrations_online() -> None: # 在线模式
+	
+    ... 
+    
+    with connectable.connect() as connection:
+        context.configure(
+            connection=connection,
+            target_metadata=target_metadata,
+            include_schemas=True,  # <--- 开启 Schema 扫描
+            include_name=include_name,  # <--- 指定具体扫描哪些 Schema
+        	# 等价于 PostgreSQL 的 SET search_path TO mpass, public;
+        )
+
+	...
+```
+
+
+
 #### `metadata` 元数据配置
 
 在 Alembic 的 `env.py` 文件中会有一行极其重要并关键的配置项：
@@ -994,17 +1062,23 @@ target_metadata = Base.metadata
 ​	通常只需引入以下模板即可：
 
 ```python
-my_metadata = MetaData(
-    naming_convention={
-        "ix": "%(column_0_label)s_idx",                        # 索引命名格式：列名_idx
-        "uq": "%(table_name)s_%(column_0_name)s_key",          # 唯一约束：表名_列名_key
-        "ck": "%(table_name)s_%(constraint_name)s_check",      # 检查约束：表名_约束名_check
-        "fk": "%(table_name)s_%(column_0_name)s_fkey",        # 外键：表名_当前列名_fkey
-        "pk": "%(table_name)s_pkey",                           # 主键：表名_pkey
-    }
-)
+# alembic/env.py
+# 1. 提前定义好全局统一的 metadata（包含命名约束）
+SQLModel.metadata.naming_convention = {
+    "ix": "%(column_0_label)s_idx",                        # 索引命名格式：列名_idx
+    "uq": "%(table_name)s_%(column_0_name)s_key",          # 唯一约束：表名_列名_key
+    "ck": "%(table_name)s_%(constraint_name)s_check",      # 检查约束：表名_约束名_check
+    "fk": "%(table_name)s_%(column_0_name)s_fkey",        # 外键：表名_当前列名_fkey
+    "pk": "%(table_name)s_pkey",                           # 主键：表名_pkey
+}
 
-SQLModel.metadata = my_metadata
+# ⚠️ 注意：全局替换后，所有 SQLModel 子类都会使用新的 metadata，不要给子类单独设置 metadata，否则 Alembic 无法正确识别
+# 核心原理：
+# 在 SQLModel 中，所有的 table=True 的模型在加载时，都会自动注册到全局的 SQLModel.metadata 中。如果你在类定义中手动给它赋了一个局部变量 metadata，可能会导致当前的类无法被正确注册到全局元数据里，或者导致 Alembic 在 env.py 中引用的 target_metadata 与之对不上。
+
+target_metadata = (
+    SQLModel.metadata
+)  # 注入每张表的 metadata 元数据，用以生成每张表的结构
 
 # ❌️ 注意：一定不要在子类中设置 metadata = my_metadata！
 ```
@@ -1047,61 +1121,11 @@ SQLModel.metadata = my_metadata
 
 ###### 使用示例
 
-要让这套命名约定在 Alembic 迁移中生效，需要将它与你项目中定义 ORM 模型的基类（`Base`）元数据进行绑定。
+要让这套命名约定在 Alembic 迁移中生效，需要将它与项目中定义 ORM 模型的基类（`Base.metadata.naming_convention`）元数据配置进行绑定。
 
 以下是标准的配置流程：
 
-1. **在 ORM 模型定义中绑定（推荐）**
-
-   通常，这套配置应该写在**声明 `Base` 基础模型的地方**（比如项目中的 `models.py` 或 `database.py` 中）：
-
-   - SQLAlchemy 方式：
-
-     ```python
-     # database.py 或 models.py
-     from sqlalchemy import MetaData
-     from sqlalchemy.orm import declarative_base
-     
-     # 1. 定义命名约定
-     convention = {
-         "ix": "%(column_0_label)s_idx",
-         "uq": "%(table_name)s_%(column_0_name)s_key",
-         "ck": "%(table_name)s_%(constraint_name)s_check",
-         "fk": "%(table_name)s_%(column_0_name)s_fkey",
-         "pk": "%(table_name)s_pkey",
-     }
-     
-     # 2. 将命名约定传递给 MetaData
-     metadata = MetaData(naming_convention=convention)
-     
-     # 3. 将自定义的 metadata 绑定到 Base
-     Base = declarative_base(metadata=metadata)
-     ```
-
-   - SQLModel 方式：
-
-     ```python
-     from sqlalchemy import MetaData
-     
-     # 1. 提前定义好全局统一的 metadata（包含命名约束）
-     my_metadata = MetaData(
-         naming_convention={
-             "ix": "%(column_0_label)s_idx",
-             "uq": "%(table_name)s_%(column_0_name)s_key",
-             "ck": "%(table_name)s_%(constraint_name)s_check",
-             "fk": "%(table_name)s_%(column_0_name)s_fkey",
-             "pk": "%(table_name)s_pkey",
-         }
-     )
-     
-     # 🟢 核心：直接将全局 SQLModel 的 metadata 替换为自定义 metadata
-     SQLModel.metadata = my_metadata
-     # ⚠️ 注意：全局替换后，所有 SQLModel 子类都会使用新的 metadata，不要给子类单独设置 metadata，否则 Alembic 无法正确识别
-     # 核心原理：
-     # 在 SQLModel 中，所有的 table=True 的模型在加载时，都会自动注册到全局的 SQLModel.metadata 中。如果你在类定义中手动给它赋了一个局部变量 metadata，可能会导致当前的类无法被正确注册到全局元数据里，或者导致 Alembic 在 env.py 中引用的 target_metadata 与之对不上。
-     ```
-
-2. **在 Alembic 的 `env.py` 中引入**
+1. **在 Alembic 的 `env.py` 中引入（✅️推荐）**
 
    在 Alembic 的 `migrations/env.py` 文件中，找到 **`target_metadata` 变量**，**将其指向绑定了命名约定的 `Base.metadata`**：
 
@@ -1114,6 +1138,14 @@ SQLModel.metadata = my_metadata
      # 2. 🟢 必须导入你的模型类（让 Python 加载它们）
      # 比如你的模型写在 models.py 里：
      from app.models import Dish  # 或者导入整个模块：import app.models
+     
+     Base.metadata.naming_convention = {
+         "ix": "%(column_0_label)s_idx",
+         "uq": "%(table_name)s_%(column_0_name)s_key",
+         "ck": "%(table_name)s_%(constraint_name)s_check",
+         "fk": "%(table_name)s_%(column_0_name)s_fkey",
+         "pk": "%(table_name)s_pkey",
+     }
      
      # 这样 Alembic 就能读取到带有命名约定的元数据了
      target_metadata = Base.metadata 
@@ -1129,8 +1161,23 @@ SQLModel.metadata = my_metadata
      # 比如你的模型写在 models.py 里：
      from app.models import Dish  # 或者导入整个模块：import app.models
      
+     # 1. 提前定义好全局统一的 metadata（包含命名约束）
+     SQLModel.metadata.naming_convention = {
+         "ix": "%(column_0_label)s_idx",
+         "uq": "%(table_name)s_%(column_0_name)s_key",
+         "ck": "%(table_name)s_%(constraint_name)s_check",
+         "fk": "%(table_name)s_%(column_0_name)s_fkey",
+         "pk": "%(table_name)s_pkey",
+     }
+     
+     # ⚠️ 注意：全局替换后，所有 SQLModel 子类都会使用新的 metadata，不要给子类单独设置 metadata，否则 Alembic 无法正确识别
+     # 核心原理：
+     # 在 SQLModel 中，所有的 table=True 的模型在加载时，都会自动注册到全局的 SQLModel.metadata 中。如果你在类定义中手动给它赋了一个局部变量 metadata，可能会导致当前的类无法被正确注册到全局元数据里，或者导致 Alembic 在 env.py 中引用的 target_metadata 与之对不上。
+     
      # 3. 🟢 将 target_metadata 设置为 SQLModel 的 metadata
-     target_metadata = SQLModel.metadata
+     target_metadata = (
+         SQLModel.metadata
+     )  # 注入每张表的 metadata 元数据，用以生成每张表的结构
      ```
 
    通过这种配置，当**运行 `alembic revision --autogenerate -m "add user table"`** 时，Alembic **生成的迁移脚本中就会包含自动命名好的约束**，如：
@@ -1145,6 +1192,7 @@ SQLModel.metadata = my_metadata
        sa.UniqueConstraint('email', name=op.f('uq_users_email_key')) # 自动命名的唯一约束
    )
    ```
+
 
 ###### SQLAlchemy 元数据隔离问题
 
@@ -1226,7 +1274,7 @@ SQLModel.metadata = my_metadata
 >
 >   ```python
 >   # alembic/versions/ajidoqj2109jiajd0_add_column.py
->   
+>         
 >   ...
 >   def upgrade() -> None:
 >       """Downgrade schema."""
@@ -1901,6 +1949,8 @@ down_revision = '0987654321fe' # 上一个版本的 UUID （前驱节点），�
 核心定义：这是**专门存储在数据库中的一张记录表**，`alembic_version` 表里**永远只有一行数据**（或者**在 `<base>` 状态下为空**）--**当前数据库实际所处的版本号**。
 
 - Alembic 就是靠它来**决定该执行哪些升级或降级操作**的。
+
+  **`alembic_version` 版本记录表默认在 `public` 模式下创建**。
 
 ##### 如何创建？
 

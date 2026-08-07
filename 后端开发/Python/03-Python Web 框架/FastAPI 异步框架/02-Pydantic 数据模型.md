@@ -882,7 +882,7 @@ class Product2(BaseModel):
 product = Product2(sku_id="PROD-10293", price=99.00)
 ```
 
-### 校验方法
+### 输入校验方法
 
 Pydantic 提供了 **`@field_validator`（针对单个或多个特定字段）** 和 **`@model_validator`（针对整个对象/多字段联动）** 两个装饰器。
 
@@ -921,6 +921,68 @@ class <数据模型类>(BaseModel):
 
 - **职责分离**：属性定义归属性定义，校验逻辑归校验逻辑
 - **复用方便**：如果有多个字段需要相同的校验规则（比如 `username` 和 `nickname`），只需要在装饰器里加上即可：`@field_validator("username", "nickname")`
+
+##### 与 `Field()` 校验的优先级
+
+核心要点：在 Pydantic 中，**`@field_validator("password")`** 和 **`Field()` 校验**只能**二选一**，**`Field()` 校验优先级更高**。
+
+区别：
+
+- `Field()` 校验：优先级更高，展示的是 FastAPI 默认的错误
+
+  ```python
+  class UserCreate(BaseModel):
+      password: str = Field(
+          description="密码",
+          min_length=6,
+          max_length=16,
+      )
+  ```
+
+  ```json
+  {
+    "code": 422,
+    "message": [
+      {
+        "field": "password",
+        "msg": "String should have at least 6 characters"
+      }
+    ]
+  }
+  ```
+
+- `@field_validator()` 校验：优先级更低，但可以灵活校验、展示自定义响应信息
+
+  ```python
+  class UserCreate(BaseModel):
+      password: str = Field(
+          description="密码"
+      )
+  
+      @field_validator("password")
+      @classmethod
+      def validate_password(cls, value: str) -> str:
+          if len(value) < 6 or len(value) > 16:
+              raise ValueError("密码长度必须在6到16之间")
+          if value == value.lower() or value == value.upper() or value == value.isdigit():
+              raise ValueError("密码必须包含数字、大小写字母")
+  
+          return value
+  ```
+
+  ```json
+  {
+    "code": 422,
+    "message": [
+      {
+        "field": "password",
+        "msg": "Value error, 密码长度必须在6到16之间"
+      }
+    ]
+  }
+  ```
+
+注：绝大多数情况下，后端应该返回原始响应，由前端展示自定义信息。
 
 ##### 示例
 
@@ -1052,4 +1114,134 @@ class Emplyee(BaseModel):
 emplyee = Emplyee(name='张三', age=' 25岁 ')
 print(emplyee.model_dump(mode='json'))  # {'name': 'Tom', 'age': 25}
 ```
+
+### 输出格式化
+
+#### `@field_validator` 装饰器
+
+原则：数据库中**存储明文（或可逆的密文）**数据，**只在响应给前端的 Schema 模型 / DTO 模型里做脱敏**，不影响业务逻辑。
+
+在 FastAPI / Pydantic v2 中，最优雅的方式是使用 **`@field_serializer`** 或 **`Annotated` 自定义类型**：
+
+> **`@field_serializer` 装饰器**：**Pydantic 模型字段输出格式拦截器**。
+>
+> 核心作用：当外部调用以下方法，准备**“序列化” Pydantic 模型中的某个字段**时的**输出格式**。
+>
+> - **`model_dump()`**：把 Pydantic 模型对象转换成 **Python 字典**
+> - **`model_dump_json()`**：把 Pydantic 模型对象转换成 **JSON 字符串**
+> - 接口返回
+
+- 核心要点：**数据库中存储的是原文**，但给**前端返回 JSON** 时**自动屏蔽**某个字段中的**敏感信息**（手机号、邮箱...）。
+
+##### 核心应用场景
+
+在实际开发中，它有 3 个最典型的用处：
+
+###### 1. 数据脱敏（最常用 🟢）
+
+内存和数据库里保留**原始数据**（方便业务计算、发短信），但给前端返回 JSON 时**自动遮蔽敏感信息**：
+
+```Python
+from pydantic import BaseModel, field_serializer
+
+
+class UserResponse(BaseModel):
+    id: int
+    name: str
+    phone: str  # 内存里存的是 "13812345678"
+
+    # 🟢 拦截 phone 字段的序列化过程
+    @field_serializer("phone")
+    def serialize_phone(self, phone: str) -> str:
+        # 转换成脱敏格式
+        return f"{phone[:3]}****{phone[-4:]}"
+
+
+user = UserResponse(id=1, name="张三", phone="13812345678")
+
+# 内部读取依然是明文：
+print(user.phone)
+# 输出: "13812345678"
+
+# 但当转成 JSON 返回给前端时：
+print(user.model_dump_json())
+# 输出: {"id":1,"name":"张三","phone":"138****5678"}
+```
+
+###### 2. 特殊数据类型格式化（如 `datetime`、`Enum`）
+
+**把 Python 原生的复杂类型**（如 `datetime` 对象）**格式化为前端指定的字符串格式**（如 `YYYY-MM-DD HH:mm:ss`）：
+
+```Python
+from datetime import datetime
+from pydantic import BaseModel, field_serializer
+
+
+class ArticleSchema(BaseModel):
+    title: str
+    created_at: datetime
+
+    @field_serializer("created_at")
+    def serialize_dt(self, dt: datetime) -> str:
+        # 将 datetime 对象格式化为指定格式的字符串
+        return dt.strftime("%Y-%m-%d %H:%M:%S")
+
+
+article = ArticleSchema(title="FastAPI 教程", created_at=datetime.now())
+
+print(article.model_dump())
+# 输出: {'title': 'FastAPI 教程', 'created_at': '2026-07-27 21:57:00'}
+```
+
+###### 3. 多字段批量处理
+
+如果**Pydantic 模型里有多个字段都需要同样的格式化逻辑**（例如 `phone` 和 `emergency_phone`），可以一次性传入多个字段名：
+
+```Python
+class ContactSchema(BaseModel):
+    phone: str
+    emergency_phone: str
+
+    # 🟢 一次性指定多个字段
+    @field_serializer("phone", "emergency_phone")
+    def mask_phones(self, v: str) -> str:
+        return f"{v[:3]}****{v[-4:]}" if len(v) == 11 else v
+```
+
+##### 核心参数与进阶用法
+
+`@field_serializer` 还支持一些高级参数，用来精细控制序列化行为：
+
+```Python
+@field_serializer(
+    "created_at",
+    mode="plain",  # 序列化模式：plain (默认) 或 wrap
+    when_used="always",  # 什么时候触发：'always', 'unless-none', 'json-unless-none'
+)
+def serialize_dt(self, v):
+    ...
+```
+
+1. **`when_used` 参数：**
+
+   - `'always'`（默认）：不管是调用 `.model_dump()`（转 dict）还是 `.model_dump_json()`（转 JSON），都会触发。
+   - `'json-unless-none'`：**只有在转成 JSON 字符串时才触发**！如果希望在 Python 代码内部 `model_dump()` 依然保留原始对象，只在返回 HTTP JSON 接口时转换，这个参数非常实用。
+
+2. **`mode='wrap'` 模式：** 如果需要在 Pydantic 默认处理逻辑的基础上进行包装（例如追加前缀、处理异常），可以使用 `mode='wrap'`：
+
+   ```Python
+   @field_serializer("tags", mode="wrap")
+   def serialize_tags(self, tags: list[str], nxt) -> str:
+       # nxt 是 Pydantic 默认的序列化函数
+       default_val = nxt(tags)
+       # 在默认处理结果的基础上追加逻辑
+       return ", ".join(default_val)
+   ```
+
+##### 与 `@field_validator` 的区别
+
+| **装饰器**              | **作用时机**         | **核心作用**                | **典型应用**                          |
+| ----------------------- | -------------------- | --------------------------- | ------------------------------------- |
+| **`@field_validator`**  | **输入**（请求阶段） | 校验并清洗前端发来的数据    | 检查密码长度、验证邮箱格式            |
+| **`@field_serializer`** | **输出**（响应阶段） | 格式化/重构要发给前端的数据 | 手机号脱敏、时间格式化、Enum 转字符串 |
 

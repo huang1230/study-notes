@@ -84,7 +84,7 @@ SQL 功能极强，完成核心功能只用了 9 个动词：
 
 SQL 支持关系数据库三级模式结构。
 
-![](C:/Users/win/Desktop/学习笔记体系/AI Agent/PostgreSQL 数据库/media/SQL三级模式结构.png)
+![](media/SQL三级模式结构.png)
 
 - **外模式：即用户可以看到的数据结果展现形式。**
 
@@ -432,7 +432,7 @@ PostgreSQL 对 SQL 结构化查询语言的实现非常友好，根据**不同�
 > >
 > > 这 2 个操作必须是同步进行的，要保证原子任务的一致性。如果第一步成功了，银行系统突然断电，第二步没有执行，导致意外出现，TCL 语言就是用于预防这种情况发生。
 > >
-> > <img src="C:/Users/win/Desktop/学习笔记体系/AI Agent/PostgreSQL 数据库/media/TCL（事务控制语言）事务管理.png" style="zoom:50%;" />
+> > <img src="media/TCL（事务控制语言）事务管理.png" style="zoom:50%;" />
 
 关键的 TCL 命令：
 
@@ -687,7 +687,7 @@ PostgreSQL 的本地安装方式有 2 种：
 
 安装完成之后，打开的 `pgAdmin 4` 图形化工具：
 
-![](C:/Users/win/Desktop/学习笔记体系/AI Agent/PostgreSQL 数据库/media/pgAdmin 4 图形化界面.png)
+![](media/pgAdmin 4 图形化界面.png)
 
 > 中文设置：
 >
@@ -709,7 +709,7 @@ PostgreSQL 的本地安装方式有 2 种：
 
 ​	**搜索 “SQL Shell(psql)"** 打开；打开之后，默认情况下，**直接一步按回车 Enter 即可**，表示**当前默认登录的是 `postgres` 超级用户**。如果想登录其他用户，则需额外通过 `psql` 命令来完成。
 
-<img src="C:/Users/win/Desktop/学习笔记体系/AI Agent/PostgreSQL 数据库/media/SQLShell 面板.png" style="zoom:65%;" />
+<img src="media/SQLShell 面板.png" style="zoom:65%;" />
 
 ###### CMD 命令行工具
 
@@ -731,7 +731,7 @@ $psql -U [登录用户名 | postgres] -d [要连接的数据库 | postgres] -h [
 - **`-p`：启用的端口号。默认 5432**
 - **按下 回车Enter 输入用户密码**，密码就是按照图形界面的时候输入的密码
 
-![](C:/Users/win/Desktop/学习笔记体系/AI Agent/PostgreSQL 数据库/media/CMD 面板（登录连接数据库）.png)
+![](media/CMD 面板（登录连接数据库）.png)
 
 ###### 常用元命令（`\{x}`）
 
@@ -799,7 +799,7 @@ $psql -U [登录用户名 | postgres] -d [要连接的数据库 | postgres] -h [
 
    作用：自定义网络 `app-network`（默认是 `bridge` 模式）的作用，**主要是为了让不同的 Docker 容器之间可以通过容器名（Name）直接互相通信**（比如未来 Python、Java 后端容器想连这个数据库，直接填 `pg-study:5432` 就能通）。
 
-3. **创建 volume 挂载卷**
+3. **创建 volume 具名挂载卷**
 
    ```shell
    $docker volume create pgsql-data
@@ -840,16 +840,32 @@ $psql -U [登录用户名 | postgres] -d [要连接的数据库 | postgres] -h [
    参数说明：
 
    - **`-d`：分离模式，后台运行**
+
    - **`--name`：容器别名**
+
    - **`-p`：端口映射；将容器的 5432 端口映射到主机的 5432 端口**
+
    - **`-v`：目录映射**
+
+     > [!NOTE]
+     >
+     > **PostgreSQL：传统 FHS 规范的忠实遵循者** 在经典的 Linux 系统中，存在一套叫做 **FHS**（Filesystem Hierarchy Standard，文件系统层次结构标准）的规范。按照 FHS 规定：
+     >
+     > - `/var`：存放动态变化的数据（Variable data）。
+     > - `/var/lib`：存放服务运行时的状态和数据库文件。
+     > - `/var/lib/<app_name>`：具体某个服务的存储根目录。
+     >
+     > PostgreSQL 是一个历史悠久且非常标准的传统企业级关系型数据库，它的**镜像打包方式直接沿用了在 Linux 主机（如 Debian/Ubuntu）上安装时的惯例路径 `/var/lib/postgresql/data`**。
+
    - **`--network`：网络模式关联**
+
    - **`-e`：注入 PostgreSQL 服务所需的环境变量**
      - **`-e POSTGRES_USER=postgres`：要登录的用户**
      - **`-e POSTGRES_PASSWORD=123456`：用户密码**
      - **`-e POSTGRES_DB=postgres`：要连接的数据库**
      - **`-e POSTGRES_INITDB_ARGS="--encoding=UTF8 --locale=C"`：编码**
      - **`-e TZ=Asia/Shanghai`：时区**
+     
    - **`postgres:17-alpine`：基于 `postgres:17-alpine` 镜像创建的 Docker 容器**
 
    下次便不需要额外注入以上这些参数了，**直接 `start` 启动**即可。
@@ -962,7 +978,7 @@ $psql -U [登录用户名 | postgres] -d [要连接的数据库 | postgres] -h [
 
 这两个工作单元在操作系统中各司其职，通过协同工作来完成数据的处理和存储。
 
-<img src="C:/Users/win/Desktop/学习笔记体系/AI Agent/PostgreSQL 数据库/media/数据库服务CS架构模式通信流程.png" style="zoom:60%;" />
+<img src="media/数据库服务CS架构模式通信流程.png" style="zoom:60%;" />
 
 ### 核心概念与架构
 
@@ -1064,7 +1080,7 @@ PostgreSQL 的内存主要划分为**共享内存**（所有进程共用）和**
 | **WAL Writer**        | 负责将 `WAL Buffer` 中的日志源源不断地刷入**磁盘的 WAL 日志文件**，确保 ACID 的**持久性** | `WAL Buffer` → 磁盘      |
 | **Background Writer** | 负责定期将 `Shared Buffers` 中的脏页（Dirty Pages）写入**磁盘的数据文件**，平摊 I/O 压力 | `Shared Buffers`  → 磁盘 |
 
-![](C:/Users/win/Desktop/学习笔记体系/AI Agent/PostgreSQL 数据库/media/SQL 查询的生命周期.png)
+![](media/SQL 查询的生命周期.png)
 
 ### 逻辑存储结构
 
@@ -1076,13 +1092,13 @@ $$
 实例（Instance） → 数据库（Database）→ 模式（Schema）→ 表（Table） → 行、列（Row 、Column）
 $$
 
-![](C:/Users/win/Desktop/学习笔记体系/AI Agent/PostgreSQL 数据库/media/PostgreSQL 的逻辑存储结构.png)
+![](media/PostgreSQL 的逻辑存储结构.png)
 
 #### 核心层次结构
 
 可以把 PostgreSQL 的逻辑存储结构理解成一个**写字楼**，每一层楼都代表着一个实体。
 
-![](C:/Users/win/Desktop/学习笔记体系/AI Agent/PostgreSQL 数据库/media/PostgreSQL 的逻辑存储结构比喻.png)
+![](media/PostgreSQL 的逻辑存储结构比喻.png)
 
 ##### 1、运行进程与承载层（实例 → 数据库）
 
@@ -1110,7 +1126,7 @@ $$
 
 作用：**根据不同业务功能特性，将存储数据划分到同一相关业务功能特性的逻辑命名空间中管理。**
 
-<img src="C:/Users/win/Desktop/学习笔记体系/AI Agent/PostgreSQL 数据库/media/Schema 模式的基本概念.png" style="zoom:50%;" />
+<img src="media/Schema 模式的基本概念.png" style="zoom:50%;" />
 
 ##### 3、核心实体结构（模式 → 表 → 行/列）
 
@@ -1120,7 +1136,7 @@ $$
 - **存储结构（行 / 列）**：
   - **每一行（Row）**代表**一条记录**，**每一列（Column）**代表**一个字段**
 
-![](C:/Users/win/Desktop/学习笔记体系/AI Agent/PostgreSQL 数据库/media/表结构.png)
+![](media/表结构.png)
 
 ###### 行列（Row &  Column）
 
@@ -1146,7 +1162,7 @@ PostgreSQL 在初始化数据库集群（`initdb`）时，会自动创建两个�
 - **`pg_global`**：存储**所有数据库共享的**全局系统目录
   - **物理位置**：`pg_global` 对应的物理目录是 `$PGDATA/global/`，存放的是集群内所有数据库共用的系统表文件
 
-![](C:/Users/win/Desktop/学习笔记体系/AI Agent/PostgreSQL 数据库/media/系统表空间.png)
+![](media/系统表空间.png)
 
 核心区别：
 
@@ -1200,9 +1216,9 @@ PostgreSQL 在初始化数据库集群（`initdb`）时，会自动创建两个�
 >     - **解释**：它是 SQL 国际标准（ISO SQL）规定的系统视图。无论你用 PostgreSQL、SQL Server 还是 MySQL，都必须提供这个模式
 >     - **特点**：它是**标准、友好**的。它通过视图（Views）把 `pg_catalog` 里那些晦涩的底层数据，包装成通俗易懂、符合国际标准的表格（比如 `tables`, `columns`）
 >
-> ![](C:/Users/win/Desktop/学习笔记体系/AI Agent/PostgreSQL 数据库/media/pg_global、pg_catalog 系统表的区别.png)
+> ![](media/pg_global、pg_catalog 系统表的区别.png)
 
-![](C:/Users/win/Desktop/学习笔记体系/AI Agent/PostgreSQL 数据库/media/系统目录空间.png)
+![](media/系统目录空间.png)
 
 #### `pg_catalog` 逻辑存储系统表
 
