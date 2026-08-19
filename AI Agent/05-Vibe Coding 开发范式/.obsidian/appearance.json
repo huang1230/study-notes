@@ -1,0 +1,29 @@
+{
+  "nativeMenus": false,
+  "theme": "moonstone",
+  "baseFontSize": 15,
+  "baseFontSizeAction": false,
+  "cssTheme": "Blue Topaz",
+  "enabledCssSnippets": [
+    "typora-style",
+    "bigger-link-popup-preview",
+    "bullet-point-relationship-lines",
+    "collapsing-sidebar",
+    "custom-folder-files-tree",
+    "custom-icons-differing-files-and-folders",
+    "custom-icons-for-frontmatter-tags",
+    "custom-icons-for-specific-folders",
+    "enlarge-image-on-hover",
+    "hyphenation-and-justification",
+    "image-cards",
+    "media-grid",
+    "nicer-checkboxes",
+    "outliner-for-the-outline-and-file-explorer",
+    "smaller-scrollbar",
+    "stylish-blockquotes",
+    "subtler-folding-gutter-arrows",
+    "tag-pills",
+    "better-bullet-points-in-edit-mode",
+    "autofading-ui"
+  ]
+}
