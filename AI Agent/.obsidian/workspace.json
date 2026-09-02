@@ -13,12 +13,12 @@
             "state": {
               "type": "markdown",
               "state": {
-                "file": "02-大模型基础概念/04-LLM API 使用/03-Tool Use 工具使用层.md",
+                "file": "02-大模型基础概念/04-LLM API 使用/03-Tool Use 工具层使用/02-Function Calling 自定义工具函数调用.md",
                 "mode": "source",
                 "source": false
               },
               "icon": "lucide-file",
-              "title": "03-Tool Use 工具使用层"
+              "title": "02-Function Calling 自定义工具函数调用"
             }
           }
         ]

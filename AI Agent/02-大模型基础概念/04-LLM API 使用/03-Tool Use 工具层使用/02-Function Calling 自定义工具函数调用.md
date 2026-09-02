@@ -5242,13 +5242,169 @@ if __name__ == "__main__":
 
 > [!NOTE]
 >
-> 核心要点：仅靠一个 `is_satisfied` 布尔值来判定 Critic 评估者所得出的反思回答是否通过有时候太过武断，LLM 模型的输出是**不确定性**的，如果有时候 “抽风” 给 “坏” 的反思建议一个 `is_satisfied=True`，那么整个反思建议循环就崩溃了；所以可以优化的实现方案是**基于一个 `score` 分数**，通过**多轮反思给出的 `score >= 80` 来得出一个较好的 LLM 回答**。
+> **核心要点：**
+>
+> ​	仅靠一个 `is_satisfied` 布尔值来判定 Critic 评估者所得出的反思回答是否通过有时候太过武断，LLM 模型的输出是**不确定性**的，如果有时候 “抽风” 给 “坏” 的反思建议一个 `is_satisfied=True`，那么整个反思建议循环就崩溃了；
+>
+> ​	所以可以优化的实现方案是**基于一个 `score` 分数**，通过**多轮反思给出的 `score >= 80` 来得出一个较好的 LLM 回答**。
 
-###### 核心架构模式
+###### 核心架构模式（双 Agent）
 
+```css
+                          ┌──────────────────────┐
+                          │   用户问题            │
+                          └──────────┬───────────┘
+                                     ▼
+                ┌────────────────────────────────────┐
+                │   Actor-Critic 反思循环（第 1 层）  │
+                │  for cycle in range(max_reflections)│
+                └──────────┬─────────────────────────┘
+                           │
+          ┌────────────────┼────────────────┐
+          ▼                                 ▼
+  ┌───────────────┐                ┌───────────────┐
+  │  Actor 执行    │                │  Critic 评估   │
+  │  (run_task)   │─── 回答 ──────→│ (evaluate)    │
+  │  工具调用链    │                │  打分 + 建议   │
+  └───────┬───────┘                └───────┬───────┘
+          │                                │
+          │           score / suggestion   │
+          │   ←────────────────────────────┘
+          │
+          ▼
+     ┌─────────────────────────────────────┐
+     │  决策（多路退出）                    │
+     │  ① score >= 80   → 通过，返回        │
+     │  ② 达 max_reflections → 返回历史最优 │
+     │  ③ suggestion 重复 → 能力边界，早停  │
+     │  ④ 否则 → 注入建议，进入下一轮       │
+     └─────────────────────────────────────
+```
 
+关键：**双 Agent 消息队列隔离**
+
+|            | Actor 执行者                                                 | Critic 评估者                                                |
+| ---------- | ------------------------------------------------------------ | ------------------------------------------------------------ |
+| **职责**   | 只负责**回答**（含工具调用）                                 | 只负责**评估** Actor 本轮的**回答质量，**<br />并给出 **`scroe` 得分** 与**反思建议**，<br />若不满意，则让其**重新生成**更好的回答 |
+| **上下文** | **`actor_messages`（累积对话 + 工具调用结果 + 【反思建议】）** | 每次**独立**的**单轮 Prompt**                                |
+| **输出**   | **自然语言回答**                                             | **`{score: 打分, suggestion: 反思建议}` JSON**               |
+
+<img src="media/多轮反思-双 Agent 架构.jpg" style="zoom:50%;" />
+
+###### 关键设计要素
+
+| 设计要素                 | 代码实现                                           | 解决的问题                                       |
+| :----------------------- | :------------------------------------------------- | :----------------------------------------------- |
+| **Agent 能力边界注入**   | Critic 的 **Prompt** 里写死 **Agent 工具能力边界** | 防止 Critic 提“查未来预报”这类**超出能力的要求** |
+| **分数制评估 Bast-of-N** | `score: 0-100` **替代**布尔 is_satisfied           | 支持**多轮之间比较，选出最优**                   |
+| **历史最优**             | `best_score` / `best_answer` **记录每轮最高分**    | 达上限返回**最优**，而非**越改越差**的最后一轮   |
+| **早停策略**             | **`prev_suggestion` 两次反思建议重复**即**早停**   | 卡在能力边界时**省掉无意义**的第 3 轮            |
+| **安全分数解析**         | `parse_score try/except + fallback`                | Critic 返回非法 JSON 也不崩                      |
+| **防幻觉指令**           | **“明确说明限制，不要编造”**                       | 工具没数据时，引导模型诚实说明而非编造           |
+| **上下文压缩**           | **只注入 `suggestion`，不叠加完整失败历史**        | 防止 Token 爆掉                                  |
+| **跨轮次状态**           | **`last_args` 跨纠错轮次传递**                     | 工具**函数入参振荡检测**，单次任务执行的每轮纠错 |
+
+###### 核心实现思路
+
+> 核心要点：**反思**不是"无限迭代到满意"，而是**"有边界、可比较、能早停、防编造"**的**受控循环**。
+
+1. **Agent 能力边界注入**
+
+   在 Critic 的 User Prompt 里，你**不只告诉它"怎么评"，还告诉它"什么不该扣分"**：
+
+   ```css
+   【Agent 能力边界 —— 务必据此判断，不要要求超出边界的信息】
+   - get_weather(city) 仅返回「实时天气 + 当前温度」，没有最高/最低气温、风力、湿度、预报。
+   - 系统没有自动定位能力，无法自行获知用户所在城市。
+   - 若用户缺必要参数，而 Agent 已正确索要，即视为「已正确处理」，score >= 80。
+   ```
+
+   > **为什么关键？**— LLM 的反思带有 **“过渡批判”** 倾向，它不知道你的工具要干什么，会反复要求"补上未来预报""加上风力湿度"，逼 Agent 去**编造**。把 **Agent 能力边界定死**，Critic 评估者就**不会提出超出能力的要求**，**反思**就**不会空转**
+
+2. **分数制 + 历史最优（Best-of-N）**
+
+   ```python
+   def parse_score(eval_result: dict, fallback: float) -> float:
+       """从 Critic 返回里安全取出 score；缺失/非法时退化为传入的 fallback 兜底值（长度近似）。"""
+   
+       raw = eval_result.get("score")
+       try:
+           return float(raw)
+       except (TypeError, ValueError):
+           return fallback # 解析 score 分数失败时，返回兜底的 feddback 反馈
+   		# Critic 的 json_object 输出不保证一定合法（DeepSeek 兼容性存疑）。这个函数保证：无论 Critic 返回什么，都不会崩，最多退化为"长度近似分"。
+       
+   async def run_with_reflections(
+       user_question: str,
+       actor_messages: list[ChatCompletionMessageParam],  # Actor 执行者对话历史上下文
+       tools: list[ChatCompletionToolParam],
+       max_reflections: int = 2,  # 断路器：最大反思循环上限
+   ):
+       best_score = float("-inf")  # 最高分记录器
+       best_answer = None
+   
+       for cycle in range(max_reflections + 1):  # 最大反思循环上限，最多评估 3 轮
+           # 1. Actor 执行者根据它自己的上下文生成回答（可能触发工具调用）
+           current_answer = await run_task(actor_messages, tools, last_args)
+   
+           # 2. 每一轮都评估（含最后一轮），让最后一轮也能被正确打分纳入比较
+           eval_result = await evaluate_response(user_question, current_answer or "")
+   
+           # 每一轮 current_answer 回答的分数
+           score = parse_score(eval_result, fallback=len(current_answer or ""))
+   
+           # 3. 按 score 得分更新历史最优（最高分、最好的回答）
+           if score > best_score:
+               best_score = score
+               best_answer = current_answer
+   
+           # 4. 若本轮 score 评分大于 80，代表：通过 → 直接返回当前轮次的反思回答
+           if score >= 80:
+               print("🎉 本轮反思建议所得 score 分数评估通过，直接输出当前最完整的结果。")
+               return current_answer
+   
+           # 5. 达上限 → 返回历史最高分（而非最后一轮），避免最后一轮改差了反而降级
+           if cycle == max_reflections:
+               print("⚠️ 已达到最大反思次数，输出历史最高分结果。")
+               return best_answer or current_answer  # 回退最优，而非最后
+       
+   ```
+
+   > **为什么比布尔值强**？— 布尔 `is_satisfied` 只能**"通过/不通过"**，无法回答"第 1 轮 85 分、第 2 轮 90 分、第 3 轮反而 70 分"这种场景。**反思**可能**越改越差**，所以**达反思循环上限时**应该**返回历史最高分那轮**，而不是最后一轮。
+
+3. **反思层早停策略（`suggestion` 建议重复即早停）**
+
+   ```python
+   prev_suggestion = ""
+   
+   if suggestion and suggestion == prev_suggestion: # 连续两轮同一建议 → 能力边界，直接终止
+       return best_answer # 直接返回历史最高分的那一轮回答
+   
+   # 两轮建议不相同，则换位，用于下一轮反思
+   prev_suggestion = suggestion
+   ```
+
+   > **为什么关键？**—Critic 评估者**连续两轮给同一建议**（如都让"查未来预报"），说明不是 Agent 没努力，而是 Critic 评估者给出的**反思建议涉及到了 Agent 能力边界**。再反思第 3 轮也**只会得到同样的建议**。这条**早停直接省掉 1 轮 LLM 调用**（Actor + Critic 各一次）。
+
+4. **反思建议的防幻觉指令**
+
+   在 Critic 评估者给出的反思建议中，尾部加上这么一条：
+
+   ```css
+   "若工具无法提供所需数据，明确说明限制即可，不要编造。"
+   ```
+
+   直接针对 LLM 的最大问题——**工具返回不了数据时，模型会编造**。这条指令把模型的退路**从"编造"扭成"诚实说明限制"**。
 
 ###### 具体实现过程
+
+以下 "反思"这个最容易失控的环节，用三个维度的硬约束锁死了：
+
+| 维度 | 机制                           | 防什么           |
+| :--- | :----------------------------- | :--------------- |
+| 上限 | **max_reflections + 多路早停** | **无限反思**     |
+| 质量 | **分数制 + Best-of-N**         | **越改越差**     |
+| 死锁 | **suggestion 早停策略**        | **能力边界空转** |
 
 ```python
 # ============================================================
@@ -5293,6 +5449,7 @@ async def evaluate_response(user_question: str, current_answer: str) -> dict:
         return json.loads(response.choices[0].message.content or "")
     except json.JSONDecodeError:
         # 兜底：防止 LLM 模型没严格遵守 response_format={"type": "json_object"}（兼容性存疑），返回的不是合法 JSON，json.loads 抛异常会把整个反思流程打崩。
+        # 解决方案：使用正则表达式手动解析提取出 score 和 suggestion 并返回
         return {"score": 80, "suggestion": "无法解析评估结果"}
 
 
@@ -5317,7 +5474,7 @@ async def run_with_reflections(
     """双 Agent 架构（`Actor-Critic` 模式--"旁观者评估"）
     独立运行的多轮反思 Agent，用于评估 LLM 的回答质量，并给出反馈
 
-    实现过程：单独发起一次 LLM 请求，评估 user_question 用户提问与 current_answer当前结果是否满意
+    实现过程：单独发起一次 LLM 请求，评估 user_question 用户提问与 current_answer 当前结果是否满意
 
     关键点：
     1. 将系统拆分为两个独立的 Agent 角色（可以用同一个 LLM 模型，但使用不同的 System Prompt 和 独立的 `message` 上下文消息队列）
@@ -5371,7 +5528,7 @@ async def run_with_reflections(
             print("🎉 本轮反思建议所得 score 分数评估通过，直接输出当前最完整的结果。")
             return current_answer
 
-        # 5. 达上限 → 返回历史最高分（而非最后一轮）
+        # 5. 达上限 → 返回历史最高分（而非最后一轮），避免最后一轮改差了反而降级
         if cycle == max_reflections:
             print("⚠️ 已达到最大反思次数，输出历史最高分结果。")
             return best_answer or current_answer  # 回退最优，而非最后
@@ -5397,8 +5554,6 @@ async def run_with_reflections(
 
     return best_answer or "系统处理超时，请稍后再试。"  # 理论不可达，兜底
 ```
-
-
 
 #### 2. 单上下文思维链（CoT/ReAct 自我修正模式）
 
@@ -6687,6 +6842,237 @@ LLM 模型的自我纠错 Loop 依靠 **`finish_reason` + `max_iterations` 断�
       return "系统处理超时，请稍后再试。"
   ```
 
+###### 什么情况下会进行纠错 Loop？
+
+   - **`finish_reason == 'length'`**: 超出 max_iterations 上限，翻倍 max_tokens 重试时
+
+   - 工具解析执行时：
+
+        1. **幻觉函数检测（未注册函数名）**
+        2. **幻觉参数检测（非法 JSON）**
+        3. **振荡入参检测（两次入参相同）**
+        4. **工具执行失败...**
+
+        以上情况都会触发 **“降级兜底”** 策略：返回一段以 **“错误：”** 开头、错误信息**脱敏处理后**的**纯文本 Feedback**，并作为工具执行结果，需要以 **`role:tool` 身份回传 LLM API 重新生成回答**
+
+```python
+class Agent:
+    
+	# 多工具并行执行（性能优化）
+    async def execute_parallel_tools(self, tool_calls: list, last_args) -> list:
+        """工具执行层：
+        并发执行所有工具（并行）
+
+        1. 遍历 tool_calls 数组，依次解析出 id、name、agruments 参数，统一放入 asyncio.gather() 中并发执行
+        2. 将结果汇总放入一个 results 数组中，依次构建 'role': 'tool' 角色的消息，放入 messages 数组
+        3. 错误脱敏：任何错误信息都转译成 "错误：xxx" 的格式，不传递 Traceback 堆栈信息，避免泄露用户隐私
+
+        防御工程：
+        - 幻觉函数检测（未注册函数名）
+        - 幻觉参数检测（非法 JSON）
+        - 振荡入参检测（两次入参相同）
+        - Pydantic 语义检测（检测 strict 严格模式无法覆盖的 JSON Schema 缺口）
+        - 工具执行失败...
+
+        降级兜底策略：返回一段以 “错误：” 开头、错误信息脱敏处理后的纯文本 Feedback，并作为工具执行结果，需要以 role" tool 身份回传 LLM API 重新生成回答
+        """
+
+        start_time = time.time()
+        tasks = []  # 异步任务队列（多工具并行执行，需要放入 asyncio.gather() 中）
+
+        for tool_call in tool_calls or []:
+            tool_error_info = None
+            # 当前 tool_call 工具函数参数解析、调用时发生的错误结果，依次对应 tool_call_id，装入 tool_response 工具执行结果数组中，不再执行该工具函数，后续一并发送给 LLM（以支持部分成功、部分失败、全部成功）
+
+            try:
+                # 1. 幻觉函数检测：LLM 输出中是否包含未注册的函数名
+                name = tool_call.function.name
+                if name not in TOOL_REGISTRY:
+                    tool_error_info = f"{ERROR_PREFIX} 未定义函数 {name}，支持的工具列表：{TOOL_REGISTRY.keys()}。"
+                    tasks.append(asyncio.sleep(0, result=tool_error_info))
+                    # 占用一个异步任务队列的槽位（部分失败），但不妨碍其他工具的解析执行
+                    continue  # 直接跳过，不执行后续的 arguments 参数解析、工具调用
+
+                # 2. 幻觉参数检测：LLM 生成了非法 JSON Schema 格式的参数（strict 严格模式下大概率不会）
+                raw_arguments = json.loads(tool_call.function.arguments)
+
+                # 3. 入参-振荡检测：本次入参与上次相同，则拒绝执行
+                if last_args.get(name) == raw_arguments:
+                    tool_error_info = (
+                        f"{ERROR_PREFIX} 两次调用 {name} 函数的参数相同，请重新生成。"
+                    )
+                last_args[name] = raw_arguments
+                # 使用 name 函数名作为 KEY，记录本轮LLM 输出的函数参数，用于下一轮纠错 Loop 后的入参-振荡检测
+
+                # 4. 语义校验（Pydantic 模型校验 strict 模式无法覆盖 JSON Schema 的缺口：正则、业务语义、跨字段关系...）
+                # 即使 LLM 绕过 strict 模式（有些模型不严格遵守），这里还能兜住。
+                if name == "get_weather":
+                    arguments = GetWeatherArgs.model_validate(raw_arguments)
+                elif name == "get_attraction":
+                    arguments = GetAttractionArgs.model_validate(raw_arguments)
+            except json.JSONDecodeError:
+                # 参数解析失败（传参格式不对）
+                tool_error_info = f"{ERROR_PREFIX} 参数解析失败: {tool_call.function.arguments!r}，请重新生成。"
+            except TypeError:
+                # 参数不匹配（缺少必填参数、多了未知参数等）
+                tool_error_info = f"{ERROR_PREFIX} 参数不匹配: {tool_call.function.arguments!r}，请重新生成。"
+            except ValidationError as e:
+                # Pydantic 校验失败（不符合 Field() 定义的字段边界值规则）
+                tool_error_info = (
+                    f"{ERROR_PREFIX} 参数语义校验失败：{e!s}，请重新生成。"
+                )
+            except Exception as e:  # noqa: BLE001
+                # 其他所有错误
+                tool_error_info = f"{ERROR_PREFIX} 工具执行失败-{e!s}，请稍后重试。"
+
+            # 5. 所有防御性检测通过，开始逐个装载异步工具任务到 tasks 异步任务队列中
+            if tool_error_info is not None:
+                # 如果解析当前任务参数时有错误，占位一个无意义的异步任务，并将错误信息作为工具执行结果（部分失败）
+                tasks.append(asyncio.sleep(0, result=tool_error_info))
+            else:
+                # 否则，装载一个正常的异步任务到 tasks 异步任务队列中
+                tasks.append(
+                    asyncio.to_thread(TOOL_REGISTRY[name], **arguments.model_dump())
+                )
+                # to_thread：调用工具执行："把同步函数丢到线程池执行"，不阻塞事件循环，并返回一个字典（工具执行结果）
+
+        # 6. 并发执行所有工具任务，并收集结果
+        results = await asyncio.gather(*tasks)
+        """
+        可能的结果：
+            1. ['函数1结果','函数2结果','函数3结果']
+            2. ['函数1结果','函数2 错误信息','函数3结果']
+        """
+
+        elapsed = time.time() - start_time
+        print(f"⏱️ 并行阶段完成，耗时 {elapsed:.2f} 秒")
+
+        # 7. 构建工具响应：将结果汇总放入一个 results 数组中，依次构建 'role': 'tool' 角色的消息，放入 tool_response 工具执行结果数组中返回给外部 Agent（支持部分成功、部分失败、全部成功）
+        tool_response = []
+        for i, tool_call in enumerate(tool_calls):
+            tool_response.append(
+                {"role": "tool", "tool_call_id": tool_call.id, "content": results[i]}
+            )
+
+        return tool_response
+    
+    async def run_task(
+        self,
+        llm_client: LLMClient,
+        messages: list[ChatCompletionMessageParam],
+        tools: list[ChatCompletionToolParam],
+    ) -> str:
+        """
+        自我纠错 Loop 层：
+
+        核心机制：接收并解析来自【API 网络重试层】返回的 LLM API Response 回应，采用一个 max_iterations 断路器控制纠错 Loop 循环，在解析过程中，根据 Response 回应的 finish_reason 终止条件进行不同处理。
+        直到纠错后的 Response 回应 finish_reason == 'stop'，则返回最终的回答文本。
+
+        纠错业务逻辑：
+        - 当 finish_reason == 'tool_calls' 时，则进入【工具调用层】
+        - 当 finish_reason == 'stop' 时，则返回最终的回答文本
+
+        【LLM 申请工具 - 工具调用结果回传 - LLM 生成回应】循环逻辑：
+        1. 第一次 Loop 循环：
+            1. 追加 assistant 上一轮消息（含 tool_call_id 的工具调用申请）到 messages 对话历史上下文中
+            2. 解析 tool_calls 数组，并逐个执行工具调用
+            3. 将工具调用结果 + tool_call_id 以 'tool' 身份追加到 messages 对话历史上下文中
+        2. 第二次 Loop 循环：
+            1. 再次调用 LLM API 请求（包含 assistant 上轮对话 + tool 工具结果）
+            2. LLM 根据 messages 对话历史上下文，根据 tool_call_id 追溯工具调用结果，生成下一步回答
+            3. 结合 User Prompt 用户提问需求 + 工具调用结果，返回下一步 LLM Response 回应给【自我纠错 Loop】
+        3. 第三次 Loop 循环：
+            1. 此时，finish_reason == 'stop'，返回最终的 LLM Response 回答文本给上层的【多轮反思 Loop】
+
+        什么情况下会进行纠错 Loop ？
+            - finish_reason == 'length': 超出 max_iterations 上限，翻倍 max_tokens 重试
+            - 工具解析执行时：
+                1. 幻觉函数检测（未注册函数名）
+                2. 幻觉参数检测（非法 JSON）
+                3. 振荡入参检测（两次入参相同）
+                4. 工具执行失败...
+                以上情况都会触发 “降级兜底” 策略：返回一段以 “错误：” 开头、错误信息脱敏处理后的纯文本 Feedback，并作为工具执行结果，需要以 role" tool 身份回传 LLM API 重新生成回答
+
+        错误防御机制（降级兜底-返回纯文本回答 Feedback）：
+        - 超出 max_iterations 上限
+        - LLM API 调用失败
+        - LLM API 调用超时
+        - LLM API 调用返回的 Response 回应中，finish_reason 不在 ['tool_calls', 'stop', 'length'] 中
+        """
+        max_iterations = 10  # 断路器：最大纠错 Loop 次数上限
+        max_tokens = self.MAX_TOKENS_LIMIT
+        # LLM 单次最大 Token 输出上限（循环外部初始化，每次调用都是默认值 max_tokens）
+
+        last_args = {}
+        # 上一次从 LLM 输出中解析的工具调用参数，单次执行工具任务时使用，作用于每轮纠错 Loop 后的入参-振荡检测
+
+        for _ in range(max_iterations):
+            try:
+                # 全局异步任务超时控制（接收并解析来自最内层的 LLM API Response 回应）
+                response = await asyncio.wait_for(
+                    llm_client.call_llm_api(
+                        messages, tools, max_tokens
+                    ),  # LLM API 调用重试层
+                    timeout=180.0,  # 无论循环怎么跑，180秒必须停
+                )
+                # 注：仅限 stream=False 非流式输出，流式输出不适用于 asyncio.wait_for 超时控制
+            except TimeoutError:
+                # 若 LLM API 调用超时，则降级兜底返回纯文本回答（Feedback），防止程序崩溃
+                return f"{ERROR_PREFIX} 系统处理超时，请稍后再试。"
+            except Exception:  # noqa: BLE001
+                # 若 LLM API 调用失败，则降级兜底返回纯文本回答（Feedback），防止程序崩溃
+                return f"{ERROR_PREFIX} 系统处理失败，请稍后再试"
+
+            if response:
+                choice = response.choices[0]
+                if choice.finish_reason == "tool_calls":
+                    # LLM 申请调用工具
+
+                    if choice.message.tool_calls:
+                        # 将之前的对话内容追加到对话历史上下文，用于后续工具调用结果后，回传给 LLM，让其知道 “之前发生了什么”，并根据 tool_call_id 追溯工具调用结果，以工具调用结果来生成下一步回答
+                        messages.append(
+                            cast(
+                                ChatCompletionMessageParam,
+                                choice.message.model_dump(exclude_none=True),
+                                # 字典形式，方便后续解析获取 tool_calls 数组
+                                # {'role': 'assistant', tool_calls: [{function: id, name, arguments}]} 的完整消息
+                            )
+                        )
+
+                        # 并行执行所有工具，获取工具执行结果汇总
+                        tool_result_list = await self.execute_parallel_tools(
+                            choice.message.tool_calls, last_args
+                        )
+
+                        # 将已经封装好的 'role': 'tool' 工具执行结果列表，依次追加入 messages 对话历史上下文数组中
+                        for tool_result in tool_result_list:
+                            messages.append(tool_result.copy())
+
+                elif choice.finish_reason == "length":
+                    # 超出 max_tokens 上限，Token 输出被截断 → 翻倍 max_tokens 后重新发起 LLM API 调用请求，下一轮在更大的 Token 上下文窗口中输出，避免答案被截断。
+                    max_tokens = min(max_tokens * 2, 8192)  # 设个上限，防止无限翻倍
+                    continue
+                    # 直接跳出，被截断的残缺 Response 直接丢弃，不追加到 messages 对话历史上下文，防止上下文污染
+                elif choice.finish_reason == "content_filter":
+                    # LLM Response 输出内容被安全策略拦截，直接降级兜底返回纯文本回答（Feedback）
+                    return f"{ERROR_PREFIX} 该请求被内容策略拦截。"
+                elif choice.finish_reason == "stop":
+                    # LLM Response 纠错完成，正常输出，结束循环
+                    # 追加 assistant 回复到对话历史上下文，返回最终回答文本
+                    messages.append(
+                        {"role": "assistant", "content": choice.message.content}
+                    )
+                    max_tokens = self.MAX_TOKENS_LIMIT
+                    # 一旦请求正常完成，则重置 max_tokens 为默认值，防止后续调用时，max_tokens 过大，浪费了输出 Token 配额。
+
+                    return choice.message.content or ""
+                    # 返回最终回答文本给上层的【多轮反思 Loop】，让其根据 LLM 最终回复进行反思，查看是否还有其他需要补充的内容，是否与 User Prompt 用户提问需求意图一致，是否需要重新生成回答等。
+
+        return f"{ERROR_PREFIX} 系统处理超时，请稍后再试。"
+        # 兜底：超过 max_iterations 上限，强制终止，降级返回纯文本（Feedback）给上层的【多轮反思 Loop】
+
+```
+
 ##### `role:user` 状态回传（自我纠错）
 
 > [!IMPORTANT]
@@ -7183,7 +7569,26 @@ except openai.APIError:  # 兜底
 为什么要**指数退避（backoff）**+ **流量窗口抖动错峰（jitter）**：
 
   - **指数退避**：发起 API 重试请求时，**每次重试的等待时长窗口，按照每轮循环的指数增长 `i * 2`**，等待时间按 1s → 2s → 4s → 8s 指数增长，避免**固定频率猛打服务器**，造成服务器压力过大
-  - **抖动错峰**：在**指数退避计算得出的等待时间**基础之上，**叠加**一个**随机数**，用于**再次动态扩大指数等待窗口**，防止**同一时刻大量客户端同时重试**，形成**"惊群效应"**把服务端再次打挂。
+  - **抖动错峰**：在**指数退避计算得出的等待时间**基础之上，**叠加**一个**随机数**，用于**再次动态扩大指数等待窗口**，防止**同一时刻大量客户端都等 1s 后同时重试**，形成**"惊群效应"**把服务端再次打挂。加个随机数，让**重试时间错开**。
+
+```python
+base_delay = 1.0
+max_delay = 60.0
+
+try:
+    response = await asyncio.wait_for(call_llm_api, timeout=120) # 非流式输出
+except (...) as e:
+    # 可重试错误
+    delay = min(base_delay * 2**attempt + random.uniform(0, 0.5), max_delay)
+
+    # 同步等待
+    # time.sleep(delay)
+
+    # 异步等待
+    await asyncio.sleep(delay)
+```
+
+
 
 <img src="media/LLM API 重试优化策略—指数退避&抖动错峰.jpg" style="zoom:50%;" />
 
@@ -7920,7 +8325,7 @@ def run_agent(user_msg: str, max_iterations: int = 5) -> str:
 
     详情：[L4：HTTP层—唯一抛 “异常” 的地方](#HTTP 层—唯一 “抛异常” 的地方（Retry 重试策略）)
 
-> **不同层级循环—不同分工—平级架设在同一个 `while True` 问答循环中**
+> **不同层级循环—不同分工—平级架设在同一个 `while True` 问答循环中（代码层面），数据流向则是逐层嵌套传递反馈**。
 
 #### 分层架构设计
 
@@ -7928,8 +8333,8 @@ def run_agent(user_msg: str, max_iterations: int = 5) -> str:
   ┌──────────────────────────────────────────────────────────┐
   │ 第 0 层（最外）：会话循环                                  │
   │   while True: 用户说一句 → run_task() 跑一次任务           │
-  │   终止：用户 exit                                         │
-  │   计数器：无（用户说了算）                                  │
+  │   终止：用户 exit / 超出 max_steps 总步数上限（15左右）      │
+  │   计数器：max_steps /（用户说了算）                        │
   └────────────────────────────┬─────────────────────────────┘
                                ▼ 每次用户输入
   ┌──────────────────────────────────────────────────────────┐
@@ -8082,19 +8487,89 @@ def run():
 
 ##### 四、防语义校验死循环：振荡检测 / 入参变化检测
 
+> [!NOTE]
+>
+> **为什么要做振荡检测？**
+>
+> ```python
+> if last_args.get(name) == arguments:
+>     return "Error: 参数与上次相同，请更换策略"
+> ```
+>
+> **直觉理解：**
+>
+> - LLM 有时候会"犯傻"，同一个问题反复调用同一个工具、传同一组参数。
+> - 比如问"北京天气"，LLM 调用 `get_weather("北京")`，拿到结果后又问"北京天气怎么样"，**又调用一次 `get_weather("北京")`**。
+> - 第一次已经拿到结果了，第二次再调就是浪费钱（API 调用费 + Token 费）。
+> - 这个检测就是："你上次刚用这组参数调过，这次别重复了，换点新东西。"
+
 模型陷入**死循环**的典型信号是**“连续两轮做同样的事”**。两种检测手段：
 
 1. **入参变化检测（工具层）：连续两次参数一样 = 空转**
 
    ```python
-   def execute_tool(tc, func_map, last_args):
-       args = json.loads(tc.function.arguments)
-       if last_args.get(tc.id) == args:
-           return "Error: 参数与上次相同，请更换策略"   # 强制模型换策略
-       last_args[tc.id] = args
+   # 多轮反思
+   def run_with_reflection(user_question: str):
+       ...
+       for _ in range(max_reflections + 1):
+           # 调用 LLM API 并生成回应
+           current_answer = run_task(actor_messages)
+           
+           # 将当前用户提问与 LLM 回应进行评估
+           eval_resopnse = evaluate_response(user_question, current_answer or "")
+           ...
+   
+   # 自我纠错 Loop
+   def run_task():
+       ...
+       for _ in range(max_iterations):
+           ...
+           response = call_llm_api()
+           
+           if response.finish_reason == 'tool_calls':
+               if response.choice[0].message.tool_calls or []:
+                   for tool_call in response.choice[0].message.tool_calls
+                       # 调用工具执行
+                       tool_result = execute_tool(tool_calls, last_args)
+   
+   # 工具执行层
+   async def execute_tool(tool_call, last_args) -> str:
+       """校验 + 执行 + 错误脱敏 + 入参变化检测。"""
+   
+       try:
+           name = tool_call.function.name
+   
+           # 幻觉函数检测：LLM 输出中是否包含未注册的函数名
+           if name not in TOOL_REGISTRY:
+               return f"Error: 未定义函数 {name}"
+   
+           arguments = json.loads(tool_call.function.arguments)
+   
+           # 振荡检测：本次入参与上次相同，则拒绝执行
+           if last_args.get(name) == arguments:
+               return "Error: 参数与上次相同，请更换策略"
+   
+           last_args[name] = arguments
+           # 按照 name 函数名，每次循环都记录下 tool_call.function.arguments LLM 生成的函数参数，用于下次纠错 Loop 时的入参校验
+   
+           return json.dumps(
+               await asyncio.to_thread(TOOL_REGISTRY[name], **arguments),
+               # "把同步函数丢到线程池执行"，不阻塞事件循环
+               ensure_ascii=False,
+           )
+       except json.JSONDecodeError:
+           # 参数解析失败（传参格式不对）
+           return f"错误：参数解析失败：非法 JSON: {tool_call.function.arguments!r}，请重新生成。"
+       except TypeError:
+           # 参数不匹配（缺少必填参数、多了未知参数等）
+           return f"错误：缺少或多了参数：非法 JSON: {tool_call.function.arguments!r}，请重新生成。"
+   
+       except Exception as e:  # noqa: BLE001
+           # 其他所有错误
+           return f"错误: 工具执行失败-{e!s}，请稍后重试。"
    ```
 
-2. **报错振荡检测（反思层）：连续两次报错一样 = 死循环**
+2. **报错振荡检测（纠错 Loop 层-工具执行）：连续两次报错一样 = 死循环**
 
    ```python
    def evaluate_with_oscillation(prev_error, new_error):
@@ -8105,13 +8580,13 @@ def run():
 
 > **更稳健**的做法是用 **Embedding 算语义相似度**，而不是字符串相等——**模型换措辞但本质相同**的情况**很常见**。
 
-#### 核心总结
+#### 核心架构设计总结
 
 **循环控制**的关键不是"循环起来"，而是**"分层 + 独立断路器 + 成功即退出 + 上下文精简" + 关 SDK 内置重试**。
 
 三层循环按"谁套谁"从外到内分层：**反思（任务方向）→ 纠错（工具/格式）→ 重试（网络）**：
 
-  - **最内层的 HTTP 网络重试**是确定性的，不经过 LLM，**`max_retries` 设定重试上限**，区分暂停性与确定性的**重试策略**
+  - **最内层的 HTTP 网络重试**是确定性的，不经过 LLM参与判断，**`max_retries` 设定重试上限**，区分暂停性与确定性的**重试策略**
 
     - 区分可重试与不可重试：
       - ✅️ **暂时性 — 问题在 “服务端”（可重试）**：**指数退避重试针对 ` 429/5xx/网络超时` API 错误**
@@ -8119,9 +8594,26 @@ def run():
 
     - ✅️ **指数退避 + 抖动错峰**：
       - **指数退避**：发起 API 重试请求时，**等待窗口随着每轮循环的指数增长 `i * 2`**，等待时间按 1s → 2s → 4s → 8s 指数增长，避免**固定频率猛打服务器**，造成服务器压力过大
-      - **抖动错峰**：在等待指数窗口的基础之上，增加一个**随机数**，用于**再次动态扩大指数等待窗口**，防止同一时刻多个客户端同时重试，形成**"惊群效应"**把服务端再次打挂。
+      - **抖动错峰**：在指数等待窗口的基础之上，增加一个**随机数**，用于**再次动态扩大指数等待窗口**，防止同一时刻多个客户端都等 1s 后同时重试，形成**"惊群效应"**把服务端再次打挂。加个随机数，让**重试时间错开**。
+      
+      ```python
+      base_delay = 1.0
+      max_delay = 60.0
+      
+      try:
+          response = await asyncio.wait_for(call_llm_api, timeout=120) # 非流式输出
+      except (...) as e:
+          # 可重试错误
+          delay = min(base_delay * 2**attempt + random.uniform(0, 0.5), max_delay)
+      
+          # 同步等待
+          # time.sleep(delay)
+      
+          # 异步等待
+          await asyncio.sleep(delay)
+      ```
 
-  - **中间层任务循环（自我纠错 Loop）**：
+  - **中间层任务循环（工具执行 + 状态自我纠错 Loop）**：
 
     ​	靠**原生 Function Calling 内建自我纠错**，**应用层**只写一个 **`max_iterations` 断路器**，把**工具错误/JSON 解析错误塞回 LLM 改参数**。
 
@@ -8133,13 +8625,21 @@ def run():
 
         - **`tool_calls`：申请调用工具请求**
 
-          解决方案：**解析并调用工具执行层 → 追加 `role:tool` 角色 + 工具执行结果注入 `messages` 对话上下文**  
+          方案：**解析并调用工具执行层 → 追加 `role:tool` 角色 + 工具执行结果注入 `messages` 对话上下文**  
 
         - **`length`**：**`max_tokens` 达到上限，输出消息被截断**。
 
-          解决方案：**翻倍 `max_tokens` 重试**，被截断的输出**不加入** `messages` 对话上下文，防止 LLM 模型混淆对话。
+          方案：**翻倍 `max_tokens` 重试**，被截断的残缺输出**不追加**至 `messages` 对话上下文，**防止** LLM 模型**上下文污染**
 
           > **continue 跳过本次循环，下一次循环**使用**更大**的 Token 上下文窗口输出
+
+          ```python
+          elif choice.finish_reason == "length":
+              max_tokens *= 2
+              continue
+          
+          # 注意这里的细节： 它没有把截断的回答追加到 messages 里，因为那是"残缺内容"，加了反而污染上下文。直接丢掉重来。
+          ```
 
         - **`content_filter`**：输出内容被**安全策略拦截**，直接返回**预定纯文本（Feedback 反馈），不进入下一轮循环**
 
@@ -8155,65 +8655,517 @@ def run():
 
       - ✅️ **幻觉参数检测**：防止 LLM 生成**非法 JSON Schema 参数**（通常情况下，**`strict` 严格模式能从源头避免**）
 
-      - ✅️ **入参-振荡检测**：
+      - ✅️ **入参-振荡检测（性能优化）**：
 
-        使用 `last_args` 集合**记录**每一次执行工具时的**入参校验**，若在**自我纠错 Loop** 过程中**两次解析的 `arguments` 入参都相同**则拒绝执行，防止 LLM **陷入 “认知死循环”，浪费 Token **
+        使用 `last_args` 集合**记录**每一次执行工具时的**入参校验**，若在**自我纠错 Loop** 过程中**两次解析的 `arguments` 入参都相同**则拒绝执行，防止 LLM **陷入 “认知死循环”，浪费 Token **。
 
-      - ✅️ **错误信息脱敏**：一旦**工具执行失败**（参数解析失败、缺少参数、工具调用失败...），不抛 Traceback 堆栈信息、API_KEY、用户信息... 等敏感数据，而是**转义**成 **“模型能理解、人类可读性高”** 的**以 `错误: 简要描述...` 开头**的**自然语言（语义化描述）**作为工具执行结果**回传**给 LLM，实现 **“自我纠错 Loop”** 的**闭环**
+        作用域：**单次执行工具任务时使用，作用于每轮纠错 Loop 后的入参-振荡检测**。
+      
+      - ✅️ **异常脱敏**：一旦**工具执行失败**（参数解析失败、缺少参数、工具调用失败...），不抛 Traceback 堆栈信息、API_KEY、用户信息... 等敏感数据，而是**降级转义**成 **“模型能理解、人类可读性高”** 的**以 `错误: 简要描述...` 开头**的**自然语言（语义化描述）**作为工具执行结果**回传**给 LLM，实现 **“自我纠错 Loop”** 的**闭环**，不会让整个流程崩溃。
 
   - **Critic 评估者（负责评估回答）—显式多轮反思层（Self-Reflexion）**— “可选"外挂：
 
-    - ✅️**消息队列隔离**：
+    - ✅️**消息队列隔离（上下文污染防护）**：
 
-      ​	只在**"任务完成后要评估重做"**时才加，*<Critic 评估者>* 使用**单独的对话上下文**发起 LLM 请求，且 **Evaluator 用单测/小模型**而非大模型，每一轮反思都将**反思建议注入**到 *<Actor 执行者>* 模型的 **`messages` 对话上下文消息队列**中，让其**基于 Critic 评估者给出的【反思建议】生成更好的回答**，再**继续反思**，直到满意（*`score >= 80`、超出循环上限*）为止。
-
-      ​	设定 **`max_reflections` 反思循环上限**，防止死循环。
-
+      - **独立 Critic 评估者（只负责评估，不负责回答）**→ 独立上下文 → 生成一条反思评估建议 注入 到 Actor 执行者的上下文中
+      - **Actor 执行者（只负责回答）** → 独立上下文
+      
+      只在**"任务完成后要评估重做"**时才加，*<Critic 评估者>* 使用**单独的对话上下文**发起 LLM 请求，且 **Evaluator 用单测/小模型**而非大模型，每一轮反思都将**反思建议注入**到 *<Actor 执行者>* 模型的 **`messages` 对话上下文消息队列**中，让其**基于 Critic 评估者给出的【反思建议】生成更好的回答**，再**继续反思**，直到满意（*`score >= 80`、超出循环上限*）为止。
+      
+      设定 **`max_reflections` 反思循环上限**，防止死循环。
+    
     - ✅️**Critic 评估者 Agent 的 User Prompt 设计**：
-
+    
       - 明确**评估准则**
-
+    
       - **明确告知 Agent 能力边界** — 防止评估者模型陷入 **“认知死循环”**（用户提了个 Agent 没有的能力，但还是一直反思，导致 LLM 基于反思建议的输出回答越来越差）
-
+    
       - **限制输出边界**：要求 LLM 返回一个 JSON 结构（**`{score 本轮 LLM 回答评分, suggestion 评估回答的反思建议}`**）
-
+    
       - 采用 **“打分制”**：
-
+    
         只有**超过 `score >= 80` 分数**的 **Actor 执行者回答（Assistant）**才算满意，可以返回，**否则继续反思**
-
+    
       - **降级兜底**：
-
-        ​	防止 LLM 模型**没严格遵守 `response_format={"type": "json_object"}`（兼容性存疑）**，返回的**不是合法 JSON**，`json.loads` 抛异常会把整个反思流程打崩；
-
-        ​	可以 `try-except` 返回一个 **`{"score": 80, "suggestion": "无法解析评估结果"}`** 的**兜底策略**，直接回传给 LLM 作为反思建议，让其**知道无法评估它的本轮回答**。
-
-    - ✅️**早停策略**：
-
-      ​	采用 **“打分制”**，当**两次反思建议相同**时，代表**用户提问涉及到了 Agent 能力边界**，直接**返回历史评分最高的回答**，无需再进行下一轮反思，减少 Token 消耗。
-
-    - ✅️**上下文压缩**：
-
-      ​	反馈未通过时，每一轮 **Critic 评估者给出的反思建议都以 `role:'user'` 身份注入到 Actor 执行者的 `messages` 对话上下文**中，且**只留"错误教训"（反思建议）**，防 Token 上下文空间被挤爆
-
+    
+        ​    防止 LLM 模型**没严格遵守 `response_format={"type": "json_object"}`（兼容性存疑）**，返回的**不是合法 JSON**，`json.loads` 抛异常会把整个反思流程打崩；
+    
+        ​    可以 `try-except` 返回一个 **`{"score": 80, "suggestion": "无法解析评估结果"}`** 的**兜底策略**，直接回传给 LLM 作为反思建议，让其**知道无法评估它的本轮回答**。
+    
+    
+    - ✅️**早停策略（性能优化）**：
+    
+      ​    采用 **“打分制”**，当**两次反思建议相同**时，代表**用户提问涉及到了 Agent 能力边界**，直接**返回历史评分最高的回答**，无需再进行下一轮反思，能**有效防止无效循环，减少 Token 消耗**。
+    
+    
+    - ✅️**上下文压缩，防止膨胀**：
+    
+      ​    反馈未通过时，每一轮 **Critic 评估者给出的反思建议都以 `role:'user'` 身份注入到 Actor 执行者的 `messages` 对话上下文**中，且**只留"错误教训"（反思建议）**，防 Token 上下文空间被挤爆
+    
+    
     - ✅️**反思上限触顶**：若**超出 `max_reflections` 反思循环上限**，返回**历史最优回答**
-
+    
+    
     - ✅️**降级兜底**：若 Critic 评估者模型处理问题出错，则采用 “降级兜底策略”：
-
+    
       - 要么返回**历史最优回答**，或返回**预设纯文本回答（Feedback 反馈）**
-
-  - **全程三个独立断路器硬兜底：最外层的 `max_steps` 总循环次数上限、全局异步超时**
 
   - **最外层会话交给 用户 — Actor 执行者（负责回答）**：
 
-    - 一个 **`while True` 循环**，直到用户输入 “exit” 结束符
     - 一个 **固定条件的 `while/for` 循环，设定 `max_steps` 总循环次数上限**
     - 维护一套 **`messages` — Actor 执行者对话历史上下文**：
       - System Prompt 提示词原则：*Few-shot 少样例提示，划定 Agent 能力边界、工作流程、注意事项...*
 
+> [!NOTE]
+>
+> **全程三个独立断路器硬兜底：最外层的 `max_steps` 总循环次数上限、全局异步超时**
+>
+> ```python
+> # 最外层：单词对话最多 15 轮输出，防止 Token 上下文爆满
+> max_steps = 15
+> current_step = 0
+> 
+> while current_step < max_steps: 	
+>     current_step += 1
+>     ...
+>     
+> 	for cycle in range(max_reflections + 1):  # 外层（多轮反思）：最多 3 次反思
+>         ...
+> 		for _ in range(max_iterations):      # 中间层（自我纠错 Loop）：最多 10 次工具调用循环
+>             ...
+> 			for _ in range(max_retries) : 	# 最内层（重试策略）：最多 3 次 LLM API 重试
+> 				...
+>                 response = llm.chat.completions.create(...)
+> ```
+
+###### 分层降级兜底总结
+
+| 层级   | 断路器            | 触发条件          | 结果         |
+| :----- | :---------------- | :---------------- | :----------- |
+| 重试层 | `max_retries`     | 网络错误重复出现  | 抛异常给上层 |
+| 纠错层 | `max_iterations`  | 工具反复报错/截断 | 降级兜底     |
+| 反思层 | `max_reflections` | 评分始终不达标    | 返回历史最优 |
+| 会话层 | `max_steps`       | 对话轮次过多      | 强制终止     |
 
 把 Agent 当作**"一个可能会犯错的函数"**，而不是"全知全能的神"——**循环的终止权永远握在工程代码手里**。
 
-### 简易案例
+## 最小化单 Agent 案例
+
+### 基本四层循环容错架构
+
+核心骨架：**问 → 干活 → 再问 → 再干活 → 直到满意或没次数了。**
+
+```css
+┌─────────────────────────────────────────────────────────┐
+│  第一层：反复问 LLM "你要不要用工具？"                 │
+│  └─ 直到 LLM 说"我不需要工具了" 或 达到次数上限        │
+├─────────────────────────────────────────────────────────┤
+│  第二层：如果 LLM 说要工具，就执行，把结果塞回对话      │
+│  └─ 执行前：检查参数对不对、有没有重复调用              │
+│  └─ 执行时：用线程池跑同步函数，不卡死主流程            │
+├─────────────────────────────────────────────────────────┤
+│  第三层（可选）：叫另一个 LLM 来评估回答质量            │
+│  └─ 不满意就塞一条"改进建议"回去，让第一层重新跑        │
+└─────────────────────────────────────────────────────────┘
+```
+
+#### 核心架构
+
+```css
++---------------------------------------------------------------------------------------------------+
+|                           最外层：会话交互层 (Actor 执行者)                                          |
+|  * 断路器 1：max_steps (如 15 轮)    * 维护 Actor messages 上下文    * System Prompt (划定能力边界)   |
++---------------------------------------------------------------------------------------------------+
+                                                  |
+                                                  v
++---------------------------------------------------------------------------------------------------+
+|                           外层：显式多轮反思层 (Self-Reflexion) [可选]                               |
+|  * 断路器 2：max_reflections (如 3 次)                                                              |
+|                                                                                                    |
+|    +-----------------------------------------------------------------------------------------+     |
+|    |                      中间层：自我纠错 Loop (Tool & Format Self-Correction)                 |    |
+|    |  * 断路器 3：max_iterations (如 10 次)    * 全局异步超时控制 (Timeout)                      |    |
+|    |                                                                                          |    |
+|    |    +-------------------------------------------------------------------------------+     |    |
+|    |    |                   最内层：网络重试层 (Exponential Backoff & Jitter)              |    |    |
+|    |    |  * 断路器 4：max_retries (如 3 次)    * 关闭 SDK 自动重试                         |    |    |
+|    |    |  * 确定性逻辑，不经过 LLM                                                        |    |    |
+|    |    |                                                                                |    |    |
+|    |    |     [发起 asyncio.wait_for(call_llm_api) 请求]                                  |    |    |
+|    |    |                           |                                                    |    |    |
+|    |    |                           v                                                    |    |    |
+|    |    |                   是否发生 API 异常 ?                                           |    |    |
+|    |    |                   /               \                                            |    |    |
+|    |    |                 (是)              (否)                                         |    |    |
+|    |    |                 /                   \                                          |    |    |
+|    |    |        异常类型判定 ?                 ========> [返回 LLM Response] -------------+    |    |
+|    |    |        /          \                                                             |   |    |
+|    |    |    (暂时性错误)   (确定性错误)                                                     |   |    |
+|    |    |    429/5xx/超时   4xx/用户端错误                                                  |   |    |
+|    |    |         |          |                                                            |   |    |
+|    |    |         v          v                                                            |   |    |
+|    |    |   指数退避+抖动  直接抛出异常                                                      |   |    |
+|    |    |  await sleep() (中断/崩溃)                                                       |   |    |
+|    |    |         |                                                                       |   |    |
+|    |    |         +---> (未超上限) -> 重新尝试请求                                          |   |    |
+|    |    |         |                                                                       |   |    |
+|    |    |         +---> (超 max_retries) -> 抛出异常/兜底                                   |   |    |
+|    |    +-------------------------------------------------------------------------------+ |    |    |
+|    |                                                                                      |    |    |
+|    |                                      <-----------------------------------------------+    |    |
+|    |                                      |                                                    |    |
+|    |                                      v                                                    |    |
+|    |                        检查 finish_reason 终止条件                                         |    |
+|    |                       /          |            \                                           |    |
+|    |              ("tool_calls")   ("length")   ("content_filter") / ("stop")                  |    |
+|    |                     /            |              \                                         |    |
+|    |                    v             v               v                                        |    |
+|    |            工具解析与执行层   max_tokens *= 2   直接拦截/正常输出                             |    |
+|    |            +--------------+   丢弃残缺输出       注入 messages                              |    |
+|    |            | * 幻觉函数检测 |   continue 重试                                               |    |
+|    |            | * 幻觉参数检测 |                                                              |    |
+|    |            | * 入参振荡检测 |                                                              |    |
+|    |            |   (拒绝重复入参)|                                                             |    |
+|    |            | * 异常语义化转义|                                                             |    |
+|    |            |   (无堆栈/敏感) |                                                             |    |
+|    |            +--------------+                                                               |    |
+|    |                   |                                                                       |    |
+|    |                   +---> 结果追加为 role:tool -> 注入 messages                               |    |
+|    |                   |                                                                       |    |
+|    |                   +---> 超出 max_iterations / 振荡检测 -> 触发降级 (返回预设文本 Feedback)    |    |
+|    +-------------------------------------------------------------------------------------------+ |   |
+|                                                  |                                                   |
+|                                                  v                                                   |
+|                                    评估是否开启 Critic 外挂 ?                                          |
+|                                      /               \                                               |
+|                                    (否)              (是)                                            |
+|                                     /                 \                                              |
+|                                    v                   v                                             |
+|                             直接返回本轮回答       独立 Critic 评估者 Agent                             |
+|                                                   * 隔离消息队列 & 单测/小模型                         |
+|                                                   * 输出规范 JSON: {score, suggestion}               |
+|                                                   * JSON 解析失败兜底 (假定 80 分)                     |
+|                                                                |                                     |
+|                                                                v                                     |
+|                                                     评估分支判断                                      |
+|                                                     /          \                                     |
+|                                       (score >= 80              (score < 80                          |
+|                                        或 建议相同早停)          且 未超 max_reflections)              |
+|                                              /                    \                                  |
+|                                             v                      v                                 |
+|                                      返回最优回答           注入反思建议 (role:user)                    |
+|                                                             压缩上下文 (仅保留教训)                    |
+|                                                             触发 Actor 重新生成                       |
+|                                                                    |                                 |
+|                                                             (超上限) -> 返回历史最高分回答              |
++---------------------------------------------------------------------------------------------------+---+
+                                                  |
+                                                  v
+                                     检查 current_step < max_steps
+                                      /                       \
+                                   (未超)                    (已满)
+                                    /                           \
+                           进入下一轮用户交互             终止会话，触发最外层兜底
+```
+
+![](media/最小化 Agent — 四套循环控制的 Agent 系统架构.jpg)
+
+#### 整体业务逻辑
+
+##### 数据流向
+
+```css
+actor_messages 对话历史上下文消息队列—逐层透传：
+
+用户输入：actor_messages →「会话交互层」→「多轮反思 Loop 层」→「自我纠错 Loop 层」→ 「LLM API 调用重试层」
+																			| 返回：
+																			| 	LLM Response 回应 /
+																			↓	Feedback 降级纯文本
+输出给用户：LLM Response/Feedback 降级纯文本 ←「会话交互层」←「多轮反思 Loop 层」←「自我纠错 Loop 层」
+```
+
+![](media/最小化 Agent-四层架构-数据流向图.png)
+
+##### 分层分工
+
+1. **最外层：会话交互层**—负责**控制**整个 Agent 的 **Agentic Loop 对话交互循环（`max_steps <= 15`）**
+
+   > [!NOTE]
+   >
+   > **数据流向**：
+   >
+   > - **向上输出👆**：【目标：用户视角】
+   >
+   >   **接收 LLM Response 回答** 来自 ←「多轮反思 Loop 层」←「自我纠错 Loop 层」←「LLM API 调用重试层」
+   >
+   > - 👇**向下传递 `actor_messages` 对话历史上下文**给「多轮反思 Loop 层」
+
+   核心目标：维护一个 **`actor_messages` 执行者 Agent** 的**对话历史上下文消息队列**（System Prompt 系统提示词 +  User Prompt 用户输入提示词）。
+
+2. **外层：多轮反思 Loop 层（Self-Reflection）**— 负责控制**每一轮纠错后**的 **LLM Response 回应**是否足够**满意**
+
+   > [!NOTE]
+   >
+   > **数据流向：**
+   >
+   > - **接收来自**「会话交互层」的 **`actor_messages` 对话上下文**，并**向下传递** 给「自我纠错 Loop 层」
+   > - 最终**向上输出**👆：**纠错后**的 **LLM API Response 回应** | **Feedback 降级纯文本**
+
+   核心目标：**接收并解析**来自下层的「自我纠错 Loop 层」返回的 **LLM API Response 回应**，使用一个 **`max_reflections` 断路器**控制**反思 Loop 循环次数上限（2~3次）**，防止程序**一直反思、输出越改越差**。
+
+   核心要点：
+
+   ​	采用**双 Agent（Critic 评估者- Actor 执行者）架构**，针对 Actor 执行者（自我纠错 Loop 层）返回的 LLM API Response 回应进行**独立评估其 `assistant` 回答**是否**满足 User Prompt 用户提问需求、意图是否一致** 或 有什么需要补充的地方...。
+
+   > [!IMPORTANT]
+   >
+   > **反思策略：**
+   >
+   > 1. **在 `max_reflections` 反思次数内**，对 LLM API Response Assistant 回答质量进行 **Critic 评估**，采用**打分制度**，若**评估结果是 本轮 LLM 返回的 `assistant` 回答"需要优化"（`score < 80`）**
+   > 2. 则**创建**一个**以 `role:'user'` 身份注入**一个 **“反思建议” 追加**到 **`actor_messages` Actor 执行者的对话上下文中**
+   > 3. 将**附带 “反思建议”** 的 `actor_message` 对话上下文【**逐层回传**】给**【自我纠错 Loop 层】→ 【LLM API 重试层】→ 重新生成一次回答**
+   > 4. 怎么**结束反思循环**？
+   >    1. 直到**满足（`score >= 80`）** → **返回最优回答（Best-of-N）**
+   >    2. **超过 `max_reflections` 次数上限** → **降级生成纯文本回答（降级兜底 Feedback）**。 
+
+   ```css
+   [用户提问]
+      │
+      ▼
+   ┌──────────────────────────────┐
+   │  执行者 (Actor)               │◄────────┐
+   │  1. 调用工具/更新解答           │         │
+   └──────────────┬───────────────┘         │ 重新补充执行
+                  │ 传递 (问题 + 当前回答)    │ (附带反思建议)
+                  ▼                         │
+   ┌──────────────────────────────┐         │
+   │  评估者 (Critic)              │         │
+   │  判断是否完整满足用户需求?       ├─────────┘
+   └──────────────┬───────────────┘  未通过 (PASS = False)
+                  │ 通过 (PASS = True)
+                  ▼
+             [最终输出给用户]
+   ```
+
+   核心机制：采用 **“打分制度”**，进行 **2~3 轮次**的反思
+
+   1. **消息队列隔离**：Critic 评估者 与 Actor 执行者 采用**不同**的独立对话上下文，防止**上下文污染**
+
+   2. **独立 Prompt 设计与维护**：明确**评估准则、Agent 能力边界、输出边界限制**
+
+   3. 使用一个独立的 LLM 小模型：
+
+      ​	**结合 User Prompt 用户提问需求**对**本轮 LLM API Response 输出的回应**进行 **“质量打分评估”**，最终生成一个 JSON 结构（`{score,suggestion}`）
+
+   4. **打分制选取最优**、开始 **反思 Loop 循环**：
+
+      1. **`score >= 80`**：评估者认为-LLM API Response **回答满意**、终止反思、**返回最优回答**
+      2. **`score < 80`**：评估者认为-LLM API Response **回答不满意**（可能缺少部分答案）、以 **`role:user` 身份注入 `suggestion` 反思建议**，并**追加**到 Actor 执行者的 **`actor_messages` 对话上下文**中，让其根据 **“反思建议” 重新生成一个回答**（`max_reflections` +1）
+
+   防御机制（**Best-of-N** 历史最优回答）：
+
+   1. 若反思过程中，LLM 模型**没严格遵守 `response_format={"type": "json_object"}`（兼容性存疑）**，则返回一个 `score=80` 的反思建议（“错误信息”），让 Actor 执行者知道**本轮评估无效**，直接返回**历史最优回答**
+
+   2. 若 LLM Response 返回的是一个 **以 `"错误："` 开头的回应**，则**直接返回，跳过 Critic 评估**
+
+   3. **反思建议振荡检测-早停策略**：
+
+      若**本轮次反思建议与上轮相同 → 卡在 Agent 能力边界，无需再反思**，终止省掉第 3 轮 → 直接返回**历史最优回答**
+
+   4. 若**超出 `max_reflections` 上限**，则**强制终止 “反思”（大概率是 User Prompt 问题）**，直接**降级兜底**返回**历史最优回答**给上层的**「会话交互层」**
+
+3. **中间层：自我纠错 Loop（Self-Correction）+ Agent 任务工具执行**— 负责**解析**每一次 LLM API 输出的 **Response 回应**
+
+   > [!NOTE]
+   >
+   > **数据流向**：
+   >
+   > - **接收来自**「多轮反思 Loop 层」的 **`actor_messages` 对话上下文**，并**向下传递** 给「LLM API 调用重试层」
+   > - 最终**向上输出**👆：**纠错后**的 **LLM API Response 回应** | **Feedback 降级纯文本**
+
+   核心目标：**接收并解析**来自下层的「LLM API 调用重试层」返回的 **LLM API Response 回应**，使用一个 **`max_iterations` 断路器**控制**纠错 Loop 循环次数上限（8~10次）**，防止程序一直纠错。
+
+   核心机制：主要是针对**工具执行结果回传、`max_tokens` 输出截断**等情况做**纠错 Loop 循环**，让 **LLM 重新生成回应**
+
+   防御机制：
+
+   1. 使用一个 **`asyncio.wait_for()`** 控制最内层 LLM API 调用的**超时控制**，防止程序一直**等待**
+
+   2. **解析** LLM API Response 回应，根据 **`finish_reason`** 字段**判断**其终止条件，选择**不同的处理方式**：
+
+      - **`tool_calls`：申请调用工具请求**
+
+        方案：**解析并调用工具执行层 → 追加 `role:tool` 角色 + 工具执行结果注入 `messages` 对话上下文** → **包含 `错误：...` 错误信息** → 尝试**纠错重试**（**`max_iterations +1`**）。
+
+        > [!IMPORTANT]
+        >
+        > **Tool Use 工具执行层**：
+        >
+        > 1. **追加之前的 `assistant` 消息到 `actor_messages` 对话上下文**中，**回传**工具执行结果时让 LLM 模型知道 **“之前发生了什么”**
+        >
+        > 2. 循环遍历 `choices[0].message.tool_calls`，**逐个调用本地工具**
+        >
+        > 3. **解析 `tool_call` 字段** — LLM 模型生成的工具函数调用申请对象：
+        >
+        >    - **幻觉函数检测**：防止 LLM 生成**未注册**的函数名
+        >    - **入参-振荡检测**：防止**两次纠错 Loop 后传入的参数相同**，**无效纠错**，LLM 模型陷入了 **“认知死循环”**
+        >    - **幻觉参数检测**：防止 LLM 生成**非法 JSON Schema**
+        >    - **语义校验**：通过 **Pydantic 模型**约束来覆盖 **`strict` 严格模式无法覆盖到的缺口**（数值边界、正则...）
+        >    - **工具执行失败**（任务原因）
+        >
+        >    以上检测手段所抛出的**异常信息**全都**脱敏、降级转义**为 **`"错误: 【简要描述】...”` 开头**的**纯文本语义化描述**，作为**工具执行结果**回传给 LLM API **重试纠错**，进入**下一轮纠错 Loop 循环**
+        >
+        > 4. 将 **`content: 工具执行结果` + `tool_call_id`**，以 **`role:tool` 角色**追加到 `actor_messages` 对话上下文中，在**下一轮 `max_iterations` 纠错 Loop 循环**时**回传**给下层的「LLM API 调用重试层」
+        >
+        > 5. 「LLM API 调用重试层」接收到 **`assistant` + `tool` 消息**后，根据 `content` 和 `tool_call_id` 判断**工具执行结果是否有效**：
+        >
+        >    1. **无效：重试**，并进入**下一轮 纠错 Loop 循环**
+        >    2. **有效**：直接返回**正常的 `assistant` 结果**，纠错 Loop 循环**结束**
+        >
+        > 以上纠错 Loop 循环**最多 8~10次**，也就是 **Agent 工具任务结果**最多可以被**调整修正 8~10次**。
+
+      - **`length`：超出 `max_tokens` 单次输出上限**，Token 被**截断**，尝试**纠错重试**（**`max_iterations` + 1**）
+
+        方案：**翻倍 `max_tokens` 重试**，被截断的残缺输出**不追加**至 `messages` 对话上下文，**防止** LLM 模型**上下文污染**
+
+        > **continue 跳过本次循环，下一次循环**使用**更大**的 Token 上下文窗口输出，同时设置最大上限，防止无限扩容
+        >
+        > ```python
+        > MAX_TOKENS_LIMIT = 1024 # 基础容量
+        > 
+        > for _ in range(max_iterations):
+        >     response = call_llm_api(max_tokens) # 调用 LLM API
+        >     
+        >     if response.finish_reason == 'length':
+        >     	max_tokens = min(max_tokens * 2, 8192)  # 设个上限，防止无限翻倍
+        >     	continue
+        >     elif response.finish_reason == 'stop':
+        >         # 一旦请求正常完成，则重置 max_tokens 为默认值，防止后续调用时，max_tokens 过大，浪费了输出 Token 配额。
+        >         max_tokens = self.MAX_TOKENS_LIMIT
+        > ```
+
+      - **`content_filter`**：输出内容被 LLM 安全策略过滤 → 终止，不纠错重试，**直接返回结果**
+
+      - **`stop`**：正常结束，不纠错重试，**追加 `assistant` 回应**到 **`actor_messages` 对话历史上下文**中，并**返回结果**
+
+   3. 一旦**超过 `max_iterations` 上限**，强制终止，直接**降级返回纯文本（Feedback）**
+
+4. **最内层：LLM API 调用重试层** — 负责**接收**从「会话交互层」→「多轮反思 Loop 层」→「自我纠错 Loop 层」**逐层透传进来**的 Prompt，并发送 LLM API 调用
+
+   > [!NOTE]
+   >
+   > **数据流向**：
+   >
+   > - **接收来自**「自我纠错 Loop 层」的 **`actor_messages` 对话上下文**，发起请求，**向上返回** LLM API Response 回应
+
+   核心目标：关闭 OpenAI SDK 的自动重试机制，采用由一个 **`max_retries` 断路器**来 **“手动”** 控制重试循环策略。
+
+   防御机制：使用 **`try-except` 捕获**判断 **HTTP 请求层**是否发生**异常错误**，并根据**异常类型**区分 **“可重试”** 或 **“不可重试”** 错误，从而选择不同的策略。
+
+   - **✅️ 正常输出👆**：将 LLM API Response **返回**给**上层**的**「自我纠错 Loop 层」**进行**解析**
+
+   - ❌️ 错误处理机制：
+
+     1. **⚠️可重试（服务端 “临时错误”）**— 尝试 “重新发起一次 LLM API 调用请求” — **`max_retries` +1**
+
+        - **指数退避 + 抖动错峰** 策略：给定一个**等待重试指数时长 + 随机数**，动态扩大等待窗口，防止同一时刻大量客户端发起重试请求，形成 “惊群效应”，造成服务端**雪崩级联崩溃**
+
+     2. **❌️抛出异常**：
+
+        - 不可重试异常类型（用户端 “问题”）— 除 429/409/5xx/网络超时 之外的所有异常
+        - 重试次数超出 `max_retries` 上限
+
+        直接抛出异常，由**上层**的 **「自我纠错 Loop 层」**的 `try-except` 接收**捕获**并**降级兜底**生成一段**纯文本的语义化描述**，防止程序崩溃，并将语义化描述直接**逐层向上返回**给**「多轮反思 Loop 层」→ 「会话交互层」→「用户」**
+
+###### 核心结论
+
+> [!IMPORTANT]
+>
+> > Agent 的本质其实就是 **分层隔离的循环嵌套循环（反思套纠错套重试）**，用 **“降级兜底” 防御工程**来保护程序不崩溃。
+>
+> 1. **Actor-Critic 反思闭环**（核心）
+>
+>    ```css
+>    Actor 执行 → 得 current_answer → Critic 打分(0-100)
+>      ├─ score ≥ 80            → 通过，返回当前
+>      ├─ 达 max_reflections    → 回退 best_answer（历史最高分，而非最后一轮）
+>      ├─ 建议 == 上一轮建议     → 早停，回退 best_answer
+>      └─ 否则                   → suggestion 注入 actor_messages，重跑
+>    ```
+>
+>    三个出口 + 一个继续，确保「要么进步、要么终止」，不会空转。
+>
+> 2. **工具调用-状态回传闭环**：
+>
+>    `finish_reason=="tool_calls"` → 把 **`assistant` 消息（含 `tool_calls`）append 进对话历史上下文** → 逐个执行工具 → **以 `role:"tool"` 回传结果** → 下一轮 LLM **据此生成最终回答**。
+>
+>    **状态回传**是让 LLM**「看到工具结果」**的关键。
+>
+> 3. **多层断路器 + 每层兜底**：
+>
+>    **最内层网络重试 4 次 → 中层任务循环 10 次 → 外层反思 3 轮 → 全局 120s 超时**。
+>
+>    每层都有 **`return 兜底文本`**，保证任何异常都不崩溃、不无限循环。
+>
+> 4. **工具执行层防御**：
+>
+>    按顺序：**幻觉函数检测 → JSON 解析（幻觉参数检测） → 振荡检测（两轮纠错后，同参数拒绝）→ 执行**；
+>
+>    每一类失败都返回**可读的错误文本回传给 LLM**，让它自行纠错，而不是让程序崩溃。
+>
+> 5. **score 分数驱动的「历史最优」**：`best_score` / `best_answer` 每轮比较取最高分，**达上限/早停**都回退到最优答案。
+>
+> ****
+>
+> 一句话概括：**用「嵌套循环分层 + 断路器」兜住可靠性，用「Actor-Critic + 反思 + 工具调用」提供能力，用「score 打分 + 历史最优回退 + 能力边界注入」保证反思是有效改进而非死循环。**
+
+###### 断路器的设计与生产环境调优
+
+在以上 4 层循环控制架构中：
+
+**一次最外层的对话循环 =（3 次 自我反思 Loop）+（1 次 Critic 评估调用）+（8~10次 纠错 Loop）+（4次 API 重试 Loop）**= （1 * 4 * 10 * 4）总计最大 128 ~ 160 次，这意味着**每一轮对话 LLM API 调用次数最大可以达到 160 次！**
+
+```css
+每轮反思 = Actor 纠错（10 次 × 4 次重试）+ Critic 评估（1 次）
+            = 40 + 1 = 41 次
+
+  3 轮反思 = 41 × 3 ≈ 123 次
+```
+
+| 层级     | 循环名称            | 上限                                                         |
+| :------- | :------------------ | :----------------------------------------------------------- |
+| 外层     | 多轮反思 Loop       | `max_reflections` = 3 次                                     |
+|          | Critic 反思 调用    | 1 次                                                         |
+| 中层     | 自我纠错 Loop       | `max_iterations` = 10 次                                     |
+| 内层     | API 调用重试 Loop   | `max_retries` = 3 次<br />（其实是 4 次，`range(max_retries + 1)` = 1 原始 + 3 重试） |
+| **乘积** | **总 LLM 调用极值** | **123 次**                                                   |
+
+**关键认知**— 123 次 LLM API 调用是一个**极值**，并不是每次都会这样，而是*每一次 LLM 回应都反思了3次，每次反思纠错了8~10次，每次纠错又重试了3次。*
+
+而**每一层循环**的**短路器**的**核心目标**：通过这些**极值 + 降级兜底**的设计，**防止 LLM 一直循环调用**，导致**程序一直等待，影响用户体验。**
+
+> [!IMPORTANT]
+>
+> **调优方案：**
+>
+> | 参数     | 之前设的值 | 生产常见值 | 差异                                         |
+> | :------- | :--------- | :--------- | :------------------------------------------- |
+> | 反思轮次 | 3          | 2          | 第 3 轮反思往往越改越差（你之前自己也说过）  |
+> | 纠错次数 | 10         | 3~5        | 工具纠错 5 次搞不定，第 6 次大概率还是搞不定 |
+> | 重试次数 | 3          | 3          | 合理                                         |
+>
+> 把这个极值**从 123 降到 ~40（2 × 5 × 4）**才是真正会**调优**的表现。
+
+#### 代码示例
+
+落地配置表：
+
+| 循环类型                   | 断路器 & 上限         | 终止条件（硬指标）                                           |
+| :------------------------- | :-------------------- | :----------------------------------------------------------- |
+| 全局总步数（终极安全气囊） | `max_steps` = 15      | 达到即返回部分结果                                           |
+| 语义反思（外层，可选）     | `max_reflexion` = 2~3 | 反思后未改实质内容，连续两次入参相同（语义相似度高），立即停 |
+| 工具往返（任务层）         | `max_iterations` = 5  | finish_reason != tool_calls                                  |
+| 网络重试（最内层）         | `max_retries` = 3     | 仅限 429/5xx/超时                                            |
 
 ```python
 # -*- coding: utf-8 -*-
@@ -8222,6 +9174,7 @@ import asyncio
 import json
 import os
 import random
+import re
 from typing import Any, cast
 
 import openai
@@ -8233,9 +9186,9 @@ from tavily import TavilyClient
 API_KEY = "sk-xxx"
 BASE_URL = "https://api.deepseek.com"
 MODEL = "deepseek-v4-pro"
-TAVILY_API_KEY = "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"
+TAVILY_API_KEY = "tvly-dev-3qGoAZ-xxx"
 os.environ["TAVILY_API_KEY"] = (
-    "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"
+    "tvly-dev-3qGoAZ-xxx"
 )
 
 llm = AsyncOpenAI(
@@ -8271,6 +9224,9 @@ def get_weather(city: str) -> str:
         current_condition = data["current_condition"][0]
         weather_desc = current_condition["weatherDesc"][0]["value"]
         temp_c = current_condition["temp_C"]
+
+        if not current_condition:
+            return f"错误：未获取到 {city} 的天气数据，请检查城市名称。"
 
         return f"当前 {city} 的天气是 {weather_desc}，温度为 {temp_c} 摄氏度。"
     except requests.exceptions.RequestException as e:
@@ -8388,7 +9344,7 @@ async def call_llm_api(
     base_delay: float = 1.0,  # 指数退避的基数（每次等待时长会随着 max_retries 增量）
     # 等待时间按 1s → 2s → 4s → 8s 指数增长，避免固定频率猛打服务端，造成服务端压力过大
     max_delay: float = 60.0,
-    # 抖动错峰，在 base_delay 上加一个抖动随机数，避免大量客户端同一时刻同时重试，形成"惊群效应"把服务端再次打挂。
+    # 抖动随机数，在 base_delay 上加一个抖动随机数，避免大量客户端同一时刻同时重试，形成"惊群效应"把服务端再次打挂。
 ):
     for attempt in range(max_retries + 1):
         # max_retries 断路器：最大手动重试循环次数 0,1,2,3 共 4 次
@@ -8459,19 +9415,19 @@ async def run_task(
                     )
 
                     # 遍历并解析执行工具任务
-                    for tool_call in choice.message.tool_calls:
+                    for tool_call in choice.message.tool_calls or []:
                         # 工具执行层：含上次入参检测
-                        content = await execute_tool(tool_call, last_args)
+                        tool_result = await execute_tool(tool_call, last_args)
                         messages.append(
                             {
                                 "role": "tool",
                                 "tool_call_id": tool_call.id,
-                                "content": content,
+                                "content": tool_result,
                             }
                         )
 
             elif choice.finish_reason == "length":
-                # 超出 max_tokens 上限，Token 输出被截断 → 提高 max_tokens 后重试
+                # 超出 max_tokens 上限，Token 输出被截断 → 翻倍 max_tokens 后重试，避免答案被截断。
                 max_tokens *= 2
                 continue  # # 不 append，截断消息丢弃，不加入 messages 对话历史上下文中，重新发起请求
             elif choice.finish_reason == "content_filter":
@@ -8484,7 +9440,8 @@ async def run_task(
                 )
                 return choice.message.content  # 正常结束，返回内容
 
-    return "系统处理超时，请稍后再试。"  # 兜底：超过 max_iterations 上限，强制终止，降级返回纯文本
+    return "系统处理超时，请稍后再试。"
+    # 兜底：超过 max_iterations 上限，强制终止，降级返回纯文本（Feedback）
 
 
 # 工具执行层
@@ -8566,6 +9523,7 @@ async def evaluate_response(user_question: str, current_answer: str) -> dict:
         return json.loads(response.choices[0].message.content or "")
     except json.JSONDecodeError:
         # 兜底：防止 LLM 模型没严格遵守 response_format={"type": "json_object"}（兼容性存疑），返回的不是合法 JSON，json.loads 抛异常会把整个反思流程打崩。
+        # 解决方案：使用正则表达式手动解析提取出 score 和 suggestion 并返回
         return {"score": 80, "suggestion": "无法解析评估结果"}
 
 
@@ -8590,7 +9548,7 @@ async def run_with_reflections(
     """双 Agent 架构（`Actor-Critic` 模式--"旁观者评估"）
     独立运行的多轮反思 Agent，用于评估 LLM 的回答质量，并给出反馈
 
-    实现过程：单独发起一次 LLM 请求，评估 user_question 用户提问与 current_answer当前结果是否满意
+    实现过程：单独发起一次 LLM 请求，评估 user_question 用户提问与 current_answer 当前结果是否满意
 
     关键点：
     1. 将系统拆分为两个独立的 Agent 角色（可以用同一个 LLM 模型，但使用不同的 System Prompt 和 独立的 `message` 上下文消息队列）
@@ -8644,7 +9602,7 @@ async def run_with_reflections(
             print("🎉 本轮反思建议所得 score 分数评估通过，直接输出当前最完整的结果。")
             return current_answer
 
-        # 5. 达上限 → 返回历史最高分（而非最后一轮）
+        # 5. 达上限 → 返回历史最高分（而非最后一轮），避免最后一轮改差了反而降级
         if cycle == max_reflections:
             print("⚠️ 已达到最大反思次数，输出历史最高分结果。")
             return best_answer or current_answer  # 回退最优，而非最后
@@ -8708,7 +9666,13 @@ async def chat_loop():
         }
     ]
 
-    while True:
+    max_steps = 15
+    # 最多执行 15 步，避免陷入无限循环
+
+    current_step = 0
+    while current_step < max_steps:
+        current_step += 1
+
         # 1. 用户输入问题
         user_input = input("用户：")
 
@@ -8732,26 +9696,2143 @@ if __name__ == "__main__":
     asyncio.run(chat_loop())
 ```
 
-##### 测试用例
+### 单 Agent + 2 个 LLM 辅助模块
 
-1. 
+- 基于前面的 四层循环容错架构的 单 Agent 之上作出了改进（**一个主 Agent（Actor）+ 两个 LLM 辅助模块**）
+
+#### 一、核心架构
+
+##### 四层循环嵌套（从外到内）
+
+**设计要点：**
+
+1. **关注点分离**：每层专注解决一类问题
+2. **渐进式容错**：从业务逻辑到基础设施层层保障
+3. **质量内建**：通过Critic机制主动提升输出质量
+4. **防御性设计**：所有循环都有上限，防止资源耗尽
+
+```css
+   ─────────────────────────────────────────────────────────┐
+  │ 会话循环（chat_loop）      max_steps = 15                │
+  │   用户输入 → 工具选择 → 反思 → 输出                       │
+  └───────────────────────┬─────────────────────────────────┘
+                          ▼
+  ┌─────────────────────────────────────────────────────────┐
+  │ 多轮反思循环（run_with_reflection）  max_reflections = 2 │
+  │   Actor 生成 → Critic 打分 → 不满意注入建议重做           │
+  │   Best-of-N 选最优 + 建议振荡早停                        │
+  └───────────────────────┬─────────────────────────────────┘
+                          ▼
+  ┌─────────────────────────────────────────────────────────┐
+  │ 自我纠错循环（run_task）        max_iterations = 10      │
+  │   解析 finish_reason → tool_calls/stop/length 分支       │
+  │   工具结果回传 → 模型自我修正                            │
+  └───────────────────────┬─────────────────────────────────┘
+                          ▼
+  ┌─────────────────────────────────────────────────────────┐
+  │ 网络重试循环（call_llm_api）     max_retries = 3         │
+  │   可重试(429/5xx/超时) → 指数退避+抖动                   │
+  │   不可重试(400等) → 直接抛出                             │
+  └─────────────────────────────────────────────────────────┘
+```
+
+###### 1️⃣ **会话循环（`chat_loop`）** - 用户交互层
+
+- **职责**：管理完整的用户-助手对话会话
+- **上限**：15步，防止死循环
+- **核心逻辑**：用户输入 → 工具选择 → 反思 → 输出
+- **场景**：一次完整的问答/任务执行
+
+###### 2️⃣ **多轮反思循环（`run_with_reflection`）** - 质量保证层
+
+- **机制**：Actor生成 → Critic打分 → 不满意则注入建议重做
+- **特色**：
+  - Best-of-N选最优（生成多个候选取最佳）
+  - 建议振荡早停（避免反复修改陷入死胡同）
+- **上限**：2轮反思
+- **价值**：提升输出质量，而非简单重试
+
+###### 3️⃣ **自我纠错循环（`run_task`）** - 工具执行层
+
+- **职责**：处理模型输出后的实际执行
+- **分支逻辑**：
+  - `tool_calls` → 调用外部工具并回传结果
+  - `stop` → 正常结束
+  - `length` → 长度超限处理
+- **上限**：10次迭代
+- **特点**：工具结果回传后模型可自我修正
+
+###### 4️⃣ **网络重试循环（`call_llm_api`）** - 基础设施层
+
+- **职责**：保障API调用的稳定性
+- **重试策略**：
+  - 可重试错误（429限流、5xx服务端错误、超时）→ 指数退避+抖动
+  - 不可重试错误（400等客户端错误）→ 直接抛出
+- **上限**：3次重试
+
+###### 🔄层间协作流程
+
+```css
+用户输入
+    ↓
+[会话循环] 进入对话
+    ↓
+[多轮反思] Actor生成回答 → Critic打分 
+    ↓ (合格)
+[自我纠错] 执行工具调用/处理输出
+    ↓ (需要API)
+[网络重试] 稳定调用LLM API
+    ↓
+返回最终结果给用户
+```
+
+##### 双 Agent（Critic-Actor） + 辅助 Agent
+
+| Agent                  | 职责             | 上下文                   | 输出                  |
+| :--------------------- | :--------------- | :----------------------- | :-------------------- |
+| **ActorAgent**         | 回答问题、调工具 | `actor_messages`（累积） | 自然语言回答          |
+| **CriticAgent**        | 评估质量、给建议 | 每次独立的单轮 prompt    | `{score, suggestion}` |
+| **ToolSelectionAgent** | 工具选择         | 独立的单轮 prompt        | 工具子集              |
+
+> **核心设计原则**：**消息队列隔离**——**三个 Agent 各自独立上下文，互不污染**，这是双/多 Agent 架构的命门。
+
+Actor-Critic 模式，业界有精确的对应：
+
+  1. **Reflexion（反思模式）**：**Actor 生成 + Evaluator 评估 + 反馈重做**—— 目前实现的是**带 Best-of-N 的增强版**
+  2. **Routing（路由）**：ToolSelectionAgent 就是**"路由"**的简化——**用一个 LLM 决定"这个请求走哪条路“**
+  3. **LLM-as-a-Judge**：CriticAgent 就是**"用 LLM 当裁判"打分**。
+
+###### 上下文管理策略差异
+
+| 维度         | ActorAgent           | CriticAgent          | ToolSelectionAgent |
+| :----------- | :------------------- | :------------------- | :----------------- |
+| **有无记忆** | ✅ 有（累积历史消息） | ❌ 无（单轮独立）     | ❌ 无（单轮独立）   |
+| **状态依赖** | 强依赖对话历史       | 仅依赖当前待评估内容 | 仅依赖当前任务描述 |
+| **设计目的** | 维持对话连贯性       | 保持评估客观性       | 保持决策独立性     |
+
+###### ToolSelection Agent 工具选择器
+
+> **ToolSelection Agent 动态选择工具子集**—这是一个**独立**的**辅助 Agent**（性能优化手段）
+
+核心目标：在**与 ActorAgent 正式对话之前**，根据 **User Prompt 用户提问** 与 **现有可调用的工具列表**，先**提前调用**一次 LLM API，让 LLM **识别用户的意图分类**，进而从可调用的工具列表中**过滤并动态加载**出与 User Prompt **用户问题相关的可调用工具子集**。
+
+核心优势：*减少 Token 上下文窗口占用开销，提高 LLM API 的回答准确性*
+
+适用场景：
+
+- ✅️适用：当 Agent 工程中存在**多个可调用工具**时，推荐使用。
+
+  核心目的：防止**大量工具注入**，导致 **Token 上下文无效占用过多，提前筛选工具子集能有效节省 Token 空间**，且可以根据**用户提问需求传入专用工具**，**提高** LLM 模型的**回答准确率**
+
+- **❌️不适用**：**可调用工具列表很少（小于5个）**，那么不建议使用它，因为**额外调用 LLM API** 进行**用户意图识别**的**网络成本开销无法覆盖**动态加载工具子集所带来的 Token 上下文性能优化
+
+  *（模型一般都是 几百K 甚至 1~2M 上下文窗口，几个工具输入的 Token 占用无所谓）*
+
+> [!WARNING]
+>
+> **注意事项**：
+>
+> ​    一定要在【**会话交互层**】中维护，旨**在每轮与用户对话时，提取筛选工具子集**。
+>
+>    **千万不要**放在内层循环，否则每一轮LLM API 都调用一次工具选择 Agent，会**造成额外的极大无效网络开销**！
+
+```python
+# ============================================================
+# 意图分类模块——独立的动态加载工具子集函数（ToolSelection Agent）-> 额外发起一次 LLM API 请求，建议使用一个小模型
+# ============================================================
+class ToolSelectionAgent:
+
+    async def select_relevant_tools(
+        self, llm_client: LLMClient, user_question: str
+    ) -> list:
+        """动态加载工具子集 Agent
+
+        核心机制：当 Agent 工程中存在多个可调用工具时，根据用户问题，在调用 LLM API 生成回答之前，先使用 LLM API 进行意图识别分类，只动态加载与用户问题相关的工具子集，减少 Token 上下文窗口占用开销，提高 LLM API 的回答准确性。
+
+        核心要点：意图识别 LLM 模块，采用 “独立上下文”，不与 Actor Agent 执行者的 LLM API 请求耦合，避免上下文污染，保证后者 LLM API 输出的回答质量
+
+        @params llm_client: LLMClient 客户端实例
+        @params user_question: 用户提问的问题
+        """
+
+        # 精简版 TOOL_SPEC - 节省 Token：仅包含 name 工具名称和 description 描述信息 [{name, description}...]
+        tool_descriptions = [
+            {
+                "name": tool["function"]["name"],
+                "description": tool["function"].get("description", ""),
+            }
+            for tool in TOOL_SPEC
+        ]
+
+        # 转化为可读性更高的有序列表（Markdown 格式），方便 LLM 阅读
+        # 核心要点：用 Markdown 格式把工具列表传给 LLM，比 JSON 更节省 Token，更易理解。
+        tool_descriptions_text = "\n".join(
+            [f"- {t['name']}: {t['description']}" for t in tool_descriptions]
+        )
+        """
+        - get_weather: ...
+        - get_attraction: ...
+        """
+
+        tool_system_prompt = f"""
+        你是一个智能工具选择器，请根据用户问题，判断并选择出最相关的工具子集。
+        
+        # 可调用工具列表：
+        {tool_descriptions_text}
+        
+        # 输出准则：
+        返回格式为 JSON 数组，每个元素为工具名称。工具名称必须为英文，且必须严格匹配以下工具列表中的名称。如果用户问题与所有工具均不相关，则返回空数组。
+        
+        请以标准的 JSON 格式返回结果，格式如下：
+        {{
+            tools: ["get_weather", "get_attraction"]
+        }}
+        """
+
+        # 1. 发起 LLM API 请求
+        try:
+            response = await llm_client.client.chat.completions.create(
+                model=llm_client.MODEL,
+                messages=[
+                    {"role": "system", "content": tool_system_prompt},
+                    {"role": "user", "content": user_question},
+                ],
+                response_format={"type": "json_object"},
+            )
+        except Exception:  # noqa: BLE001
+            return TOOL_SPEC  # 工具选择失败（API 调用网络问题） → 降级返回全部工具，防止程序崩溃
+
+        # 2. 解析 LLM API Response，提取工具子集
+        choice = response.choices[0]
+        select_tools = []  # 筛选后的工具子集列表
+
+        if choice.finish_reason == "stop":
+            try:
+                # 返回评估结果：{ 'tools': [...] }
+                tool_select_result = json.loads(choice.message.content or "")
+
+                if "tools" in tool_select_result:
+                    tools_arr = (
+                        tool_select_result["tools"] if tool_select_result else []
+                    )
+
+                    for tool in TOOL_SPEC:  # 遍历工具列表，筛选出用户问题相关的工具子集
+                        if tool["function"]["name"] in tools_arr:
+                            select_tools.append(tool)
+                            # 如果存在工具名称匹配，则添加到筛选后的工具子集列表中
+                else:
+                    return TOOL_SPEC
+            except json.JSONDecodeError:
+                # 防止 LLM 模型没严格遵守 response_format={"type": "json_object"}（兼容性存疑），返回的不是合法 JSON
+                return TOOL_SPEC  # 降级兜底：返回全部工具子集
+
+        return select_tools  # 返回过滤后的工具子集
 
 
+# ══════════ 第 0 层（最外）：会话循环 ══════════
+async def chat_loop():
+    """会话循环：用户输入问题，LLM 生成回答，并不断迭代优化回答质量"""
 
-## 完整案例
+    # 带 Few-Shot 少样例提示的 System Prompt 系统提示词，有助于帮助模型更好地理解任务与工具选择策略
+    AGENT_SYSTEM_RPOMPT = """..."""
 
-### 基于原生 Function Calling
+    # Actor 执行者对话历史上下文
+    actor_messages: list[ChatCompletionMessageParam] = [
+        {
+            "role": "system",
+            "content": AGENT_SYSTEM_RPOMPT,
+        }
+    ]
 
-落地配置表：
+    # 初始化 ActorAgent 执行者
+    agent = ActorAgent()
 
-| 循环类型                   | 断路器 & 上限         | 终止条件（硬指标）                                           |
-| :------------------------- | :-------------------- | :----------------------------------------------------------- |
-| 全局总步数（终极安全气囊） | `max_steps` = 15      | 达到即返回部分结果                                           |
-| 语义反思（外层，可选）     | `max_reflexion` = 2~3 | 反思后未改实质内容，连续两次入参相同（语义相似度高），立即停 |
-| 工具往返（任务层）         | `max_iterations` = 8  | finish_reason != tool_calls                                  |
-| 网络重试（最内层）         | `max_retries` = 3     | 仅限 429/5xx/超时                                            |
+    # 初始化单例 LLM Client 客户端
+    llm_client = LLMClient()
+
+    # 初始化 ToolSelectionAgent 工具选择器
+    tool_selection_agent = ToolSelectionAgent()
+
+    max_steps = 15  # 最多执行 15 轮对话，防止死循环
+
+    for _ in range(max_steps):
+        # 1. 用户输入问题
+        user_input = input("用户：")
+
+        # 2. 退出循环条件
+        if user_input in ["exit", "quit"]:
+            break
+
+        print(f"🔍 用户提问：{user_input}")
+
+        # 3. 追加用户输入到对话历史上下文
+        actor_messages.append({"role": "user", "content": user_input})
+
+        # 4. 先调用 LLM API 识别用户问题，动态加载工具子集
+        selected_tools = await tool_selection_agent.select_relevant_tools(
+            llm_client, user_input
+        )
+
+        # 5. LLM 生成回答（经过多轮反思 Loop ← 自我纠错 Loop ← LLM API 网络重试层）
+        final_answer = await agent.run_with_reflection(
+            llm_client, user_input, actor_messages, selected_tools
+        )
+
+        # 6. 输出回答
+        print(f"🤖 助手：{final_answer}")
+```
+
+##### 架构认知：什么是多 Agent 编排？
+
+严格来说，ToolSelectionAgent 和 CriticAgent 不是独立的 Agent，而是**用 LLM 实现的两个辅助函数**——它们：
+
+  - 没有自己的工具集
+  - 没有自己的记忆/状态
+  - 不独立完成"任务"，只完成"子步骤"（挑工具 / 打分）
+
+|                  | 多 LLM 调用                               | 多 Agent 编排                                         |
+| :--------------- | :---------------------------------------- | ----------------------------------------------------- |
+| **本质**         | 一个任务里多次调 LLM，每次不同角色/prompt | 多个独立 Agent 通过协调者动态协作                     |
+| **当前案例代码** | ✅ 就是这个                                | ⚠️ 沾边，但不完整                                      |
+| **典型例子**     | 反思、工具选择、摘要                      | LangGraph multi-agent、AutoGen GroupChat、CrewAI Crew |
+
+**关键架构认知：一个主 Agent（Actor）+ 两个 LLM 辅助模块，靠固定流程串起来（工具选择 → Actor → Critic → 循环）**
+
+- ToolSelectionAgent  →  路由（挑工具）      ← 辅助模块，不是独立 Agent
+- ActorAgent          →  主 Agent（回答）     ← 唯一真正的 Agent
+- CriticAgent         →  评估（打分）         ← 辅助模块，不是独立 Agent
+
+> [!NOTE]
+>
+> **引言：什么是真正的多 Agent 编排？**
+>
+> 当需要以下场景时，才会升级到真正的多 Agent 编排：
+>
+> ```python
+>   协调者 Agent（Orchestrator）
+>      ├─→ 调研子 Agent（负责查资料）
+>      ├─→ 分析子 Agent（负责分析）
+>      ├─→ 写作子 Agent（负责输出）
+>      └─→ 评审子 Agent（负责把关）—— 这些可以并行
+> ```
+>
+> 即：**一个任务拆成多个独立子任务，多个 Agent 各自有完整能力（工具+记忆+角色），协调者动态调度，Agent 之间并行+通信**。
+>
+> | 差距             | 多 Agent 编排                                              | 现有案例代码                                        |
+> | :--------------- | :--------------------------------------------------------- | :-------------------------------------------------- |
+> | **动态协调**     | 协调者（Orchestrator）动态决定"现在派谁、派几个、怎么组合" | 流程写死在 `chat_loop` 里，固定顺序                 |
+> | **Agent 间通信** | Agent 之间有显式的消息传递协议（双向对话）                 | Critic→Actor 的反馈是通过注入 user 消息模拟的，单向 |
+> | **并行分工**     | 多个 Agent 并行处理不同子任务                              | Agent 串行（只有工具层是并行的）                    |
+>
+> 核心要点：**消息队列隔离**。
+>
+> ```css
+> - ToolSelectionAgent：独立上下文，不污染 Actor
+> - CriticAgent：独立上下文（messages=[{"role":"system",...}]）
+> - ActorAgent：actor_messages 累积上下文
+> ```
+>
+>  这三个 Agent 各自独立的消息队列，正是多 Agent 编排里的命门——上下文污染。
+
+结言：这个案例是 **"单 Agent + 两个 LLM 辅助模块"** 的 **Actor-Critic 架构（多 Agent 经典实现之一，基础架构）**，踩到了多 Agent 的**边**（角色分离 + 消息隔离），但还不是业界说的"多 Agent 编排"（缺动态协调、Agent 通信、并行分工）。
+
+#### 二、核心业务流程
+
+##### 整体业务流程
+
+```css
+  ┌───────────────────────────────────────────────────────────────────────────────┐
+  │                      第 0 层：会话交互层（chat_loop）                           │
+  │   断路器①：max_steps = 15                                                      │
+  │   维护 actor_messages 对话上下文 · System Prompt 划定能力边界 + Few-Shot         │
+  └───────────────────────────────────┬───────────────────────────────────────────┘
+                                      │ ① 用户输入 user_question
+                                      ▼
+  ┌───────────────────────────────────────────────────────────────────────────────┐
+  │              辅助 Agent：工具选择层（ToolSelectionAgent）                       │
+  │   独立 LLM 调用（建议小模型）· 独立上下文 · 失败兜底返回全部工具                    │
+  │   用 Markdown 精简描述工具（省 Token）· 输出 JSON 工具子集                        │
+  └───────────────────────────────────┬───────────────────────────────────────────┘
+                                      │ ② selected_tools（过滤后的工具子集）
+                                      ▼
+  ┌───────────────────────────────────────────────────────────────────────────────┐
+  │           第 1 层：多轮反思循环（run_with_reflection）【可选】                   │
+  │   断路器②：max_reflections = 2（最多 3 轮）· Actor-Critic 双 Agent              │
+  │                                                                               │
+  │   ┌─────────────────────────────────────────────────────────────────────────┐ │
+  │   │              第 2 层：自我纠错循环（run_task）                             │ │
+  │   │   断路器③：max_iterations = 10 · 全局超时 asyncio.wait_for(180s)          │ │
+  │   │   last_args 单次任务内初始化（入参振荡检测作用域）                          │ │
+  │   │                                                                         │ │
+  │   │   ┌───────────────────────────────────────────────────────────────────┐ │ │
+  │   │   │          第 3 层：网络重试循环（call_llm_api）                       │ │ │
+  │   │   │   断路器④：max_retries = 3（共 4 次尝试）· 关闭 SDK 自动重试          │ │ │
+  │   │   │                                                                   │ │ │
+  │   │   │   发起 LLM API 请求                                                │ │ │
+  │   │   │        │                                                          │ │ │
+  │   │   │        ▼                                                          │ │ │
+  │   │   │   是否抛异常？ ─── 否 ───→ 返回 LLM Response ────────────┐          │ │ │
+  │   │   │        │                                               │          │ │ │
+  │   │   │       是                                               │          │ │ │
+  │   │   │        ▼                                               │          │ │ │
+  │   │   │   异常类型判定？                                        │          │ │ │
+  │   │   │    ├─ 暂时性(429/5xx/超时/连接)                         │          │ │ │
+  │   │   │    │     └─→ 指数退避 + 抖动错峰 → await sleep          │          │ │ │
+  │   │   │    │           ├─ 未超 max_retries → 重新尝试 ──────────┤          │ │ │
+  │   │   │    │           └─ 超限 → 抛出异常（交给上层兜底）         │          │ │ │
+  │   │   │    └─ 确定性(4xx 用户端错误) → 直接抛出，不重试           │           │ │ │
+  │   │   └───────────────────────────────────────────────────────────────────┘ │ │
+  │   │                          │ 返回 Response                                 │ │
+  │   │                          ▼                                              │ │
+  │   │   检查 finish_reason 终止条件？                                          │ │
+  │   │    ├─ "tool_calls" ──→ 进入工具解析与执行层                               │ │
+  │   │    ├─ "length"     ──→ max_tokens *= 2（上限 8192）→ continue            │ │
+  │   │    │                   （丢弃残缺输出，防上下文污染）                      │ │
+  │   │    ├─ "content_filter" → 返回 ERROR_PREFIX 拦截文本                      │ │
+  │   │    └─ "stop"       ──→ 追加 assistant → 重置 max_tokens → 返回回答       │ │
+  │   │                                                                         │ │
+  │   │   工具解析与执行层（execute_parallel_tools）                             │ │
+  │   │   ┌─────────────────────────────────────────────────────────────┐      │ │
+  │   │   │  四重防御（逐个 tool_call）：                                 │      │ │
+  │   │   │   ① 幻觉函数检测：name ∉ TOOL_REGISTRY → 拒绝                 │      │ │
+  │   │   │   ② 幻觉参数检测：json.loads 失败 → 拒绝                      │      │ │
+  │   │   │   ③ 入参振荡检测：last_args[name] 相同 → 拒绝                 │      │ │
+  │   │   │   ④ Pydantic 语义校验：补 strict 覆盖不了的正则/跨字段         │      │ │
+  │   │   │                                                             │      │ │
+  │   │   │  并行执行：asyncio.gather + asyncio.to_thread                │      │ │
+  │   │   │    （支持部分成功 / 部分失败 / 全部成功）                       │      │ │
+  │   │   │  错误脱敏：ERROR_PREFIX 纯文本，不传 Traceback/敏感信息        │       │ │
+  │   │   └─────────────────────────────────────────────────────────────┘       │ │
+  │   │                          │                                              │ │
+  │   │                          ▼                                              │ │
+  │   │   结果封装 role:tool + tool_call_id → 注入 messages → 下一轮纠错          │ │
+  │   │                                                                         │ │
+  │   │   超 max_iterations → 降级返回预设文本（ERROR_PREFIX）                     │ │
+  │   └─────────────────────────────────────────────────────────────────────────┘ │
+  │                          │ 获得 current_answer                                │
+  │                          ▼                                                    │
+  │   以 ERROR_PREFIX 开头？ ─── 是 ───→ 跳过 Critic，直接返回（错误短路）            │
+  │                          │                                                    │
+  │                          否                                                   │
+  │                          ▼                                                    │
+  │   独立 Critic 评估者 Agent（隔离消息队列 · 建议小模型/单测）                       │
+  │   输出规范 JSON：{score, suggestion}（tool_choice="none" 禁工具）               │
+  │   解析降级：json.loads → isinstance 检查 → 兜底（异常 50 分 / 解析失败 80 分）    │
+  │                          │                                                    │
+  │                          ▼                                                    │
+  │   评估分支判断：                                                                │
+  │    ├─ score >= 80 ───────────────────→ 通过，返回当前回答                       │
+  │    ├─ 建议与上轮相同（振荡早停）──→ 能力边界，返回历史最优（Best-of-N）             │
+  │    ├─ 超 max_reflections ────────→ 返回历史最高分（Best-of-N）                  │
+  │    └─ 否则 → 注入反思建议(role:user) → 上下文压缩(仅留教训) → 重新反思纠错         │
+  └───────────────────────────────────┬───────────────────────────────────────────┘
+                                      │ ③ final_answer
+                                      ▼
+                         检查 current_step < max_steps
+                           ├─ 未超 → 进入下一轮用户交互
+                           └─ 已满 → 终止会话（最外层兜底）
+```
+
+> [!NOTE]
+>
+> 核心机制：
+>
+> - **四层循环嵌套（会话 → 反思 → 纠错 → 重试）**+ **两个横切 Agent（工具选择、Critic 评估）**，每一层都有**独立断路器**，每一个**失败分支**都有**降级兜底（Feedback 反馈）**
+> - **数据（`actor_messages`）单向逐层透传，反馈（`role:tool / role:user`）逆向注入回传**
+
+##### 防御性设计工程
+
+| 环节               | 隐藏机制                                                   | 位置                                  |
+| :----------------- | :--------------------------------------------------------- | :------------------------------------ |
+| **工具选择**       | 独立上下文 + 失败兜底返回全部工具                          | `select_relevant_tools` 的 try/except |
+| **振荡检测作用域** | `last_args` 在 `run_task` 单次任务内初始化，跨反思轮次重置 | 防"反思后合理重调"被误判              |
+| **错误短路**       | `current_answer.startswith(ERROR_PREFIX)` 跳过 Critic      | 防"错误文本被当回答评估"              |
+| **Best-of-N**      | `best_score`/`best_answer` 每轮比较，达上限返回最高分      | 防"越改越差反而降级"                  |
+| **能力边界**       | Critic 评估者的 System Prompt 写死工具能力边界             | 防"要求超出能力的信息"逼 Actor 编造   |
+
+这些隐藏机制体现了**防御性设计**哲学，每一条都在解决特定的边界问题：
+
+| 机制             | 解决的问题                          | 如果不处理会怎样                       |
+| :--------------- | :---------------------------------- | :------------------------------------- |
+| **工具选择兜底** | 工具选择 Agent 可能解析失败或返回空 | 任务彻底卡死，无工具可用               |
+| **振荡检测重置** | 反思后Actor可能合理调整参数         | 正常优化被误判为参数振荡，提前终止     |
+| **错误短路**     | Actor执行出错返回错误文本           | Critic对错误信息打分，给出无意义的建议 |
+| **Best-of-N**    | 反思轮次越多回答可能越差            | 最终输出比第一版还差，质量退化         |
+| **能力边界写死** | Actor不知道Critic的评判标准         | 被迫编造数据满足Critic的高要求         |
+
+#### 三、关键设计点
+
+1. **分层断路器（防死循环的核心）**
+
+   每一层**循环**都有**独立**的**计数器**，绝不共用：
+
+   ```python
+   max_steps = 15          # 会话层：最多 15 轮对话
+   max_reflections = 2     # 反思层：最多 3 轮反思
+   max_iterations = 10     # 纠错层：最多 10 次工具往返
+   max_retries = 3         # 重试层：最多 4 次调用（1原始+3重试）
+   ```
+
+   > 设计意图：不是"相信模型会停"，而是"每一层都有硬天花板，任何一层失控都被自己的断路器截断"。
+   >
+   > 这是 Agent 工程最核心的认知——循环的终止权在工程代码手里，不在模型手里。
+
+2. **多路早停（反思层的精细退出控制）**
+
+   反思层不是简单的"到上限就停"，而是四路退出：
+
+   ```python
+   if score >= 80:                        # ① 满意 → 立即返回当前回答
+   if cycle >= max_reflections:           # ② 到上限 → 返回历史最优（Best-of-N）
+   if prev_suggestion == suggestion:      # ③ 建议重复 → Agent 能力边界早停
+   # ④ 否则 → 注入建议，继续下一轮反思
+   ```
+
+   > 设计意图：LLM 反思有**"过度批判"**倾向（**越改越差**），所以用 **Best-of-N 记录历史最优**，用 **“两轮反思建议重复则早停”** 来检测 **"User Prompt 用户提问需求是否卡 在 Agent 能力边界"**。
+   >
+   > 这是把"反思"从"无限迭代"变成"受控搜索"。
+
+3. **振荡检测（两个维度的防空转）**
+
+   | 维度             | 位置                     | key               | 防什么                       |
+   | :--------------- | :----------------------- | :---------------- | :--------------------------- |
+   | **入参振荡**     | `execute_parallel_tools` | `name`（函数名）  | 模型反复用相同参数调同一工具 |
+   | **反思建议振荡** | `run_with_reflection`    | `prev_suggestion` | Critic 反复给同一建议        |
+
+   > 关键设计细节：入参振荡的 `last_args` 放在 `run_task` **自我纠错 Loop 层内部**（而非反思层），作用域**限定**在 **单次对话任务执行时的 "单次纠错循环"**。
+   >
+   > 这是经过多轮迭代才敲定的正确边界——跨反思轮次重新调用工具是合理的，不该被误判。
+
+   对比：
+
+   | 对比维度     | 入参振荡检测                 | 反思建议振荡检测                      |
+   | :----------- | :--------------------------- | :------------------------------------ |
+   | **检测层级** | 自我纠错循环（`run_task`）   | 多轮反思循环（`run_with_reflection`） |
+   | **检测对象** | 工具调用参数是否重复         | Critic建议是否重复                    |
+   | **触发后果** | 打断工具重复调用，避免死循环 | 提前结束反思轮次，避免无效迭代        |
+   | **判定标准** | 函数名 + 参数完全一致        | 建议文本相似（字符串匹配）            |
+   | **设计意图** | 防"工具滥用"                 | 防"建议无效循环"                      |
+
+   协作关系：
+
+   ```css
+   [多轮反思循环]
+       │
+       ├── Critic 给出建议 → 【建议振荡检测】→ 若重复则早停
+       │
+       └── Actor 根据建议调整 → 生成新回答
+              │
+              ▼
+   [自我纠错循环]
+       │
+       └── 工具调用 → 【入参振荡检测】→ 若重复则拦截
+   ```
+
+   两层振荡检测形成**垂直防护**：
+
+   - **上层（反思建议振荡）**：防止Critic提供无新意的反馈
+   - **下层（入参振荡）**：防止Actor执行机械重复的操作
+
+   > [!NOTE]
+   >
+   > **💡 为什么 key 不同？**
+   >
+   > - 入参振荡用 **`name`（函数名）** 就够了，因为防的是**"同一工具同一参数"**，不同工具即使参数相同也不构成振荡
+   > - 反思建议振荡用 **`prev_suggestion`** 与**上一轮反思建议进行全文比较**，因为 Critic 的建议是自然语言，没有明确的"名称"可标识
+
+4. **Agent 能力边界注入（防过度批判，最精华的一处）**
+
+   Critic 评估者 Agent 的 System Prompt 里**写死了 Actor 执行者 Agent 的能力边界**：
+
+   ```css
+   【Agent 能力边界 —— 务必据此判断，不要要求超出边界的信息】
+   - get_weather 仅返回「实时天气 + 当前温度」，没有风力、湿度、预报。
+   - 系统没有自动定位能力。
+   - 若用户缺参数而 Agent 已正确索要，视为「已正确处理」，score >= 80。
+   ```
+
+   > 设计意图：
+   >
+   > ​	LLM 反思的最大问题是"它不知道你的工具能干什么"，会反复要求"补上未来预报""加风力湿度"，逼 Actor 去**胡乱编造**。把边界写死，Critic 评估者就不会提超出能力的要求——这是**"反思不空转"**的根本保障。
+
+5. **四重工具防御（`execute_parallel_tools`）**
+
+   - **幻觉函数检测**：name not in TOOL_REGISTRY → 拒绝
+   - **幻觉参数检测**：json.loads 失败 → 拒绝
+   - **入参振荡检测**：last_args 相同 → 拒绝
+   - **Pydantic 语义校验**：补 strict 模式覆盖不了的正则/跨字段... 等缺口
+
+   > 设计意图：
+   >
+   > ​    **`strict: true` 只能保证 JSON Schema 层面的结构正确**，保证不了"正则、业务语义、跨字段关系"。**Pydantic 层**补上这个**缺口**——即使模型绕过 strict（部分模型不严格遵守），这里还能兜住。
+
+6. **降级兜底（防崩溃的工程哲学）**
+
+   全代码贯穿一个原则：**任何一层失败都返回脱敏的纯文本，绝不崩溃**。
+
+   ```python
+   ERROR_PREFIX = "错误："   # 统一错误前缀
+   
+   # 工具错误：脱敏后以 role:tool 回传
+   return f"{ERROR_PREFIX} 查询天气时遇到网络问题"
+   
+   # 纠错层超时/异常：返回纯文本
+   return f"{ERROR_PREFIX} 系统处理超时，请稍后再试。"
+   
+   # 反思层：错误文本跳过 Critic
+   if current_answer.startswith(ERROR_PREFIX):
+      return current_answer
+   ```
+
+   > 边界意识：区分 **"给 LLM 看的错误"（带 `ERROR_PREFIX`，用于纠错）**和**"给用户看的兜底"（无前缀，直接返回）**。
+
+7. **多级 JSON 解析降级**
+
+   ```css
+   json.loads → isinstance 检查 → 兜底分数
+   ```
+
+   LLM 的 `response_format={"type":"json_object"}` 不保证 100% 生效（DeepSeek 兼容性存疑），所以**每次解析都有兜底，评分解析失败绝不崩**。
+
+#### 四、性能优化点
+
+1. **多工具并行执行（最大的性能优化）**
+
+   ```python
+   tasks = [asyncio.to_thread(TOOL_REGISTRY[name], **arguments) for ...]
+   results = await asyncio.gather(*tasks)   # 并发执行
+   ```
+
+     - **`asyncio.gather`：多个工具并发执行，而非串行**。查天气 + 查景点本来是 2 次串行等待，现在并行只等最慢的那个。
+     - **`asyncio.to_thread`**：把**同步工具函数丢到线程池，不阻塞事件循环**——这是 async 架构里调同步库的正确姿势
+
+2. **部分失败处理**
+
+   ```python
+   if tool_error_info is not None:
+      # 如果解析当前任务参数时有错误，占位一个无意义的异步任务，并将错误信息作为工具执行结果（部分失败）
+      tasks.append(asyncio.sleep(0, result=tool_error_info))
+   else:
+      # 否则，装载一个正常的异步任务到 tasks 异步任务队列中
+      tasks.append(asyncio.to_thread(TOOL_REGISTRY[name], **arguments.model_dump()))
+      # to_thread：调用工具执行："把同步函数丢到线程池执行"，不阻塞事件循环，并返回一个字典（工具执行结果）
+   ```
+
+   并行工具执行允许"部分成功部分失败"——失败的路返回错误，成功的路正常返回，不整体崩溃丢失已成功的数据。
+
+3. **工具子集动态加载（省 Token）**
+
+   ```python
+   selected_tools = await tool_selection_agent.select_relevant_tools(llm_client, user_input)
+   ```
+
+   - **只加载相关工具**：如果用户只问天气，`get_attraction` 的 schema 就不进上下文，省 Token
+   - **Markdown 格式描述工具**（`- get_weather: ...`）而非完整 JSON Schema，进一步省 Token
+   - 工具选择用**独立上下文**，不污染 Actor 执行者 Agent 的 `actor_messages` 对话历史上下文
+
+   > 代价：每次对话多一次 LLM 调用。所以注释里建议"用一个小模型"做工具选择——这是成本换 Token 的经典权衡。
+
+4. **全异步非阻塞**
+
+   ```python
+   llm = AsyncOpenAI(...)          # 异步客户端
+   response = await llm.chat.completions.create(...)   # await
+   ```
+
+   全程 `async/await`，避免同步阻塞。这是高并发场景（多用户同时对话）的基础。
+
+5. **`max_tokens` 单次回答 Token 输出上限—动态调整**
+
+   ```python
+   # length 截断 → 翻倍重试 → 限制翻倍的最大 max_tokens 量，防止无限扩容
+   max_tokens = min(max_tokens * 2, 8192)
+   # stop 完成 → 重置
+   max_tokens = self.MAX_TOKENS_LIMIT
+   ```
+
+   - 截断时翻倍（1024 → 8192），避免答案被切
+   - 完成后重置，防止后续调用浪费输出 Token 配额
+
+6. **指数退避 + 抖动错峰（防惊群效应）**
+
+   ```python
+   delay = min(base_delay * 2**attempt + random.uniform(0, 0.5), max_delay)
+   ```
+
+   - **指数退避**：1s → 2s → 4s，避免固定频率猛打服务端
+   - **抖动错峰**：加随机数，避免大量客户端同一时刻同时重试，形成惊群效应打挂服务端
+
+7. **上下文压缩（防 token 爆炸）**
+
+   ```python
+   actor_messages.append({
+      "role": "user",
+      "content": f"改进建议：{suggestion}\n..."   # 只注入建议
+   })
+   ```
+
+   反思时**只注入 "反思建议“** ，不叠加完整失败过程。多轮失败最容易让上下文爆掉，这条省了大量 Token。
+
+#### 五、核心总结
+
+##### 防御性工程
+
+> [!NOTE]
+>
+> 整个 Agent 架构的设计哲学体系都围绕了一个点 — 防御性工程。
+
+| 维度              | 机制                                                   |
+| :---------------- | :----------------------------------------------------- |
+| **防死循环**      | 四层独立断路器 + 多路早停                              |
+| **防崩溃**        | 逐层降级兜底，纯文本返回                               |
+| **防空转**        | 入参振荡 + 建议振荡检测                                |
+| **防幻觉**        | 幻觉函数/参数检测 + Pydantic 校验 + "不要胡乱编造"指令 |
+| **防过度批判**    | 能力边界注入 Critic prompt                             |
+| **防越改越差**    | Best-of-N 记录历史最优                                 |
+| **防 Token 爆炸** | 工具子集加载 + 上下文压缩 + `max_tokens` 动态调整      |
+| **防惊群**        | 指数退避 + 抖动                                        |
+
+##### 机制之间的协同关系
+
+| 主机制                            | 辅助机制                    | 协同效果                                                     |
+| :-------------------------------- | :-------------------------- | :----------------------------------------------------------- |
+| **振荡检测**（防空转）            | 四层断路器（防死循环）      | 振荡检测失效时，断路器兜底强制停止                           |
+| **Pydantic校验**（防幻觉）        | "不要编造"指令（防幻觉）    | 结构约束 + 语义约束，双重保险                                |
+| **Best-of-N**（防越改越差）       | 能力边界注入（防过度批判）  | 批判不过度 → 改动不大 → Best-of-N 记录历史最优回答，形成良性循环 |
+| **工具子集加载**（防 Token 爆炸） | 上下文压缩（防 Token 爆炸） | 减少输入 Token + 控制输出 Token，双向节省                    |
+
+###### 💡 设计精髓：防御的"纵深"与"均衡"
+
+1. **纵深防御**：每个维度不是单一机制，而是多层叠加（如防幻觉 = 结构校验 + 语义指令 + 能力边界约束）
+2. **均衡设计**：防过度批判与防越改越差形成"正反馈环"——Critic不瞎指挥，Actor不乱改，Best-of-N 与降级兜底保住回答底线
+3. **成本意识**：防token爆炸的机制直接关系到API调用成本，是工程落地必须考虑的"经济性"防护
+
+这套防御体系覆盖了从**基础设施**（网络惊群）到**业务逻辑**（幻觉/振荡）再到**用户体验**（越改越差）的全链路，是一个非常成熟的Agent工程实践。
+
+> [!IMPORTANT]
+>
+> 本质：把 Agent 当作"一个可能会犯错的函数"，而不是"全知全能的神"。每一层都假设"它会失败"，并为失败准备退路。
+>
+> 这套防御哲学，比任何单个技术细节都更值钱——它决定了这个 Agent 在真实生产环境的恶劣条件下能不能活下来。
+
+#### 代码示例
+
+```python
+import asyncio
+import json
+import os
+import random
+import time
+from typing import cast
+
+import openai
+import requests
+from openai import AsyncOpenAI
+from openai.types.chat import ChatCompletionMessageParam, ChatCompletionToolParam
+from pydantic import BaseModel, Field, ValidationError
+from tavily import TavilyClient
+
+ERROR_PREFIX: str = "错误："
+# 统一错误信息前缀（回传给 LLM 看的），防止因为中英文符号混合导致业务逻辑错误
 
 
+# ── L4：真实函数执行层（含超时 + 降级） ────────────────────────
+def get_weather(city: str) -> str:
+    """
+    外部工具：
+    通过调用天气查询 API 获取指定城市的真实天气信息
+    """
+
+    # API 端点：请求 JSON 格式的数据（工具调用结果信息）
+    url = f"https://wttr.in/{city}?format=j1"
+
+    # TODO: 调用 API 获取天气信息
+    try:
+        # 1. 发起 HTTP 网络请求
+        response = requests.get(url)
+
+        # 2. 检查 HTTP 状态码是否为 200
+        response.raise_for_status()
+
+        # 3. 解析返回的 JSON 数据
+        data = response.json()
+
+        # 4. 提取天气信息
+        current_condition = data["current_condition"][0]
+        weather_desc = current_condition["weatherDesc"][0]["value"]
+        temp_c = current_condition["temp_C"]
+
+        if not current_condition:
+            return f"{ERROR_PREFIX} 未获取到 {city} 的天气数据，请检查城市名称。"
+
+        return f"当前 {city} 的天气是 {weather_desc}，温度为 {temp_c} 摄氏度。"
+    except requests.exceptions.RequestException as e:
+        # 处理网络错误（降级为纯文本生成，作为工具调用结果，以 'tool' 身份回传 LLM）
+        return f"{ERROR_PREFIX} 查询天气时遇到网络问题 - {e!s}"
+
+    except (KeyError, IndexError) as e:
+        # 处理 API 返回的数据解析错误（降级为纯文本生成）
+        return f"{ERROR_PREFIX} 解析天气数据失败，可能是城市名称无效 - {e!s}"
+
+
+def get_attraction(city: str, weather: str) -> str:
+    """
+    外部工具：
+    根据 city 城市 和 weather 天气，使用 Tavily Search API 搜索并返回优化后的景点推荐信息
+    """
+
+    # 1.从环境变量中读取 TAVILY 第三方服务的 API 密钥
+    api_key = os.environ.get("TAVILY_API_KEY")
+    if not api_key:
+        return f"{ERROR_PREFIX} 未配置TAVILY_API_KEY环境变量。"
+
+    # 2. 初始化Tavily客户端
+    tavily = TavilyClient(api_key)
+
+    # 3. 构造一个精确的查询，发送给 Tavily Search API 识别并搜索
+    query = f"'{city}' 在'{weather}'天气下最值得去的旅游景点推荐及理由"
+
+    try:
+        # 4. 调用 API，include_answer=True会返回一个综合性的回答
+        response = tavily.search(query, search_depth="basic", include_answer=True)
+
+        # 5. 直接使用 Travily API 返回的答案，它足够干净，几乎没有冗余信息
+        if response.get("answer"):
+            return response["answer"]  # 基于所有搜索结果的总结性回答
+
+        # 6. 如果没有综合性回答，则格式化原始结果
+        formatted_results = []
+        for result in response.get("results", []):
+            formatted_results.append(f"- {result['title']}: {result['description']}")
+
+        if not formatted_results:
+            return f"{ERROR_PREFIX} 未找到符合条件的旅游景点。"
+
+        # 7. 返回自然语言结果信息（观察信息）
+        return "根据搜索，为您找到如下信息：\n" + "\n".join(formatted_results)
+
+    except Exception as e:  # noqa: BLE001
+        return f"{ERROR_PREFIX} 执行Tavily搜索时出现问题 - {e}"
+
+
+# Pydantic 模型：用于语义校验 LLM 输出的 JSON Schema 中 arguments 函数参数是否合法
+class GetWeatherArgs(BaseModel):
+    city: str = Field(
+        ...,
+        description="需要查询天气的城市名称。如：'北京'、'上海'等。城市名称必须为中文",
+        pattern=r"[\u4e00-\u9fa5]+",
+    )
+
+
+class GetAttractionArgs(BaseModel):
+    city: str = Field(
+        ...,
+        description="需要查询天气的城市名称。如：'北京'、'上海'等。城市名称必须为中文",
+        pattern=r"[\u4e00-\u9fa5]+",
+    )
+    weather: str = Field(
+        ...,
+        description="需要查询的天气情况。如：'晴天'、'雨天'等。天气情况必须为中文",
+        pattern=r"[\u4e00-\u9fa5]+",
+    )
+
+
+# ── L1：客户端 + Schema 防御 ──────────────────────────────
+# 可调用工具函数列表
+TOOL_SPEC: list[ChatCompletionToolParam] = [
+    # 工具1：查询天气（独立，可并行）
+    {
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "description": "通过调用天气查询 API 获取指定城市的真实天气信息。当用户提问'XX'天气、'XX'多少度时，调用该工具。不支持查询非城市（如国家、星球）",
+            "strict": True,
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "city": {
+                        "type": "string",
+                        "description": "需要查询天气的城市名称。如：'北京'、'上海'等。",
+                    }
+                },
+                "additionalProperties": False,
+                "required": ["city"],
+            },
+        },
+    },
+    # 工具2：查询景点（独立，可并行）
+    {
+        "type": "function",
+        "function": {
+            "name": "get_attraction",
+            "description": "根据 city 城市 和 weather 天气，使用 Tavily Search API 搜索并返回优化后的景点推荐信息。当用户提问'XX'天气下适合去哪里玩，'XX'天气下，该XX城市有什么景点推荐时，调用该工具。不支持查询非城市（如国家、星球）",
+            "strict": True,
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "city": {
+                        "type": "string",
+                        "description": "需要查询天气的城市名称。如：'北京'、'上海'等。",
+                    },
+                    "weather": {
+                        "type": "string",
+                        "description": "需要查询的天气情况。如：'晴天'、'雨天'等。",
+                    },
+                },
+                "additionalProperties": False,
+                "required": ["city", "weather"],
+            },
+        },
+    },
+]
+
+# 工具函数注册表
+TOOL_REGISTRY = {
+    "get_weather": get_weather,
+    "get_attraction": get_attraction,
+}
+
+
+class LLMClient:
+    """
+    一个用于调用任何调用 OpenAI API 接口的 LLM 服务的客户端
+    """
+
+    API_KEY = "sk-882beb448d5f4be39d797abc3e32e46f"
+    BASE_URL = "https://api.deepseek.com"
+    MODEL = "deepseek-v4-pro"
+    TAVILY_API_KEY = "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"
+    os.environ["TAVILY_API_KEY"] = (
+        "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"
+    )
+
+    def __init__(self):
+
+        self.client = AsyncOpenAI(
+            api_key=self.API_KEY,
+            base_url=self.BASE_URL,
+            max_retries=0,  # 关掉 SDK 内置自动重试机制，选择 “手动重试”
+            timeout=30.0,
+            # LLM API 请求超时时间设为 30 秒，避免长时间等待，超时失败的请求也会被重试
+        )
+
+    # ══════════ 第 3 层（最内）：网络重试（不经过 LLM，确定性）══════════
+    async def call_llm_api(
+        self,
+        messages: list[ChatCompletionMessageParam],
+        tools: list[ChatCompletionToolParam],
+        max_tokens: int = 1024,
+    ):
+        """
+        LLM API 调用重试层
+
+        @params messages: Actor 执行者 Agent 的对话历史上下文消息队列
+        @params max_tokens: LLM API 请求单次输出最大 tokens 数量，默认 1024，后续若 Response 输出被截断（finish_reason == 'length'），则翻倍 max_tokens 重新请求
+        @params tools: LLM API 请求中可调用的工具函数列表（过滤后）
+
+
+        作用：在与 LLM API 交互过程中，如果遇到错误，在 max_reties 次重试机会内，根据报错 OpenAI SDK 的异常类链进行分层捕获（区分 “可重试” 与 “不可重试” 错误）并判断是否需要进行根据 max_reties 最大重试次数进行 base_delay 增量等待时长的指数退避重试 + 抖动错峰。
+
+        如何区分可重试、不可重试：
+        - 可重试：暂时性错误（429、5xx、网络超时） -> 服务端临时出错 ->退避重试
+        - 不可重试：确定性错误（4xx 里除 429、409 外）-> 客户端错误 -> 不重试，直接抛出异常或修改参数
+        """
+
+        # 1. 发起 LLM API 请求，包裹在一层 max_retries 重试策略中
+        max_retries = 3  # 可重试循环次数上限
+        base_delay = 1.0  # 指数等待时长基数，会随着 max_retries 重试次数指数增长（1s -> 2s -> 4s...）
+        max_delay = 60.0  # 抖动随机数。指数等待时长 + 抖动随机数，作为每次重试间隔（错峰），防止同一时刻大量客户端发起重试请求，造成 “惊群效应”，导致 API 服务端雪崩级联崩溃
+
+        for attempt in range(max_retries + 1):
+            # max_retries 断路器：最大手动重试循环次数 0,1,2,3 共 4 次（1次原始 + 3 次重试）
+            try:
+                response = await self.client.chat.completions.create(
+                    model=self.MODEL,
+                    messages=messages,
+                    tools=tools,
+                    max_tokens=max_tokens,
+                    stream=False,
+                )
+
+                # 2. 返回 LLM API Response 回应给上层的【自我纠错 Loop】解析
+                return response
+            except (
+                openai.RateLimitError,  # 429
+                openai.InternalServerError,  # 5xx
+                openai.APITimeoutError,  # 超时
+                openai.APIConnectionError,  # 连接超时
+            ) as e:
+                # 临时性的可重试错误（服务端-临时错误）
+                if attempt == max_retries:  # 最后一次失败才 raise
+                    # 若达到 max_retries 重试次数上限，则抛出异常
+                    # 由上层的【自我纠错 Loop 层】捕获并返回转义后的纯文本降级兜底回答
+                    raise
+
+                # 否则，使用指数退避 + 抖动错峰策略，等待一段时间后重试
+                delay = min(base_delay * 2**attempt + random.uniform(0, 0.5), max_delay)
+                print(
+                    f"[retry {attempt + 1}/{max_retries}] {type(e).__name__}, {delay:.1f}s 后重试"
+                )
+                await asyncio.sleep(delay)
+
+            except (
+                openai.BadRequestError,
+                openai.AuthenticationError,
+                openai.PermissionDeniedError,
+                openai.NotFoundError,
+            ):
+                # 确定性的不可重试错误（客户端 的问题），重试无意义
+                # 直接抛出异常，由上层的【自我纠错 Loop 层】捕获并返回转义后的纯文本降级兜底回答
+                raise
+            except Exception:
+                # 其他未预料的异常，直接抛出
+                raise
+
+
+# ============================================================
+# 意图分类模块——独立的动态加载工具子集函数（ToolSelection Agent）-> 额外发起一次 LLM API 请求，建议使用一个小模型
+# ============================================================
+class ToolSelectionAgent:
+
+    async def select_relevant_tools(
+        self, llm_client: LLMClient, user_question: str
+    ) -> list:
+        """动态加载工具子集 Agent
+
+        核心机制：当 Agent 工程中存在多个可调用工具时，根据用户问题，在调用 LLM API 生成回答之前，先使用 LLM API 进行意图识别分类，只动态加载与用户问题相关的工具子集，减少 Token 上下文窗口占用开销，提高 LLM API 的回答准确性。
+
+        核心要点：意图识别 LLM 模块，采用 “独立上下文”，不与 Actor Agent 执行者的 LLM API 请求耦合，避免上下文污染，保证后者 LLM API 输出的回答质量。
+
+        关键机制：工具选择器要么选择全部工具，要么选择至少一个工具，绝对不能选择空集，这会造成 LLM API 传入的 tools 参数为空（tools=[]），导致 LLM API 输出的是 XML 原始文本。
+
+        @params llm_client: LLMClient 客户端实例
+        @params user_question: 用户提问的问题
+        """
+
+        # 精简版 TOOL_SPEC - 节省 Token：仅包含 name 工具名称和 description 描述信息 [{name, description}...]
+        tool_descriptions = [
+            {
+                "name": tool["function"]["name"],
+                "description": tool["function"].get("description", ""),
+            }
+            for tool in TOOL_SPEC
+        ]
+
+        # 转化为可读性更高的有序列表（Markdown 格式），方便 LLM 阅读
+        # 核心要点：用 Markdown 格式把工具列表传给 LLM，比 JSON 更节省 Token，更易理解。
+        tool_descriptions_text = "\n".join(
+            [f"- {t['name']}: {t['description']}" for t in tool_descriptions]
+        )
+        """
+        - get_weather: ...
+        - get_attraction: ...
+        """
+
+        tool_system_prompt = f"""
+        你是一个智能工具选择器，请根据用户问题，判断并选择出最相关的工具子集。
+        
+        # 可调用工具列表：
+        {tool_descriptions_text}
+        
+        # 重要准则：
+        - 只要用户问题包含「天气」「气温」「多少度」「冷不冷」等关键词，就必须选择 get_weather，
+            不要判断城市是否有效、是否真实存在——那是工具执行后该处理的事，不是你该过滤的。
+        - 只要用户问题包含「景点」「玩」「旅游」等关键词，就必须选择 get_attraction。
+        
+        # 输出准则：
+        返回格式为 JSON 数组，每个元素为工具名称。工具名称必须为英文，且必须严格匹配以下工具列表中的名称。如果用户问题与所有工具均不相关，则返回空数组。
+        
+        请以标准的 JSON 格式返回结果，格式如下：
+        {{
+            tools: ["get_weather", "get_attraction"]
+        }}
+        """
+
+        # 1. 发起 LLM API 请求
+        try:
+            response = await llm_client.client.chat.completions.create(
+                model=llm_client.MODEL,
+                messages=[
+                    {"role": "system", "content": tool_system_prompt},
+                    {"role": "user", "content": user_question},
+                ],
+                response_format={"type": "json_object"},
+            )
+        except Exception as e:  # noqa: BLE001
+            print(f"⚠️ 工具选择失败（{type(e).__name__}），降级返回全部工具")
+            return TOOL_SPEC  # 工具选择失败（API 调用网络问题） → 降级返回全部工具，防止程序崩溃
+
+        # 2. 解析 LLM API Response，提取工具子集
+        choice = response.choices[0]
+        select_tools = []  # 筛选后的工具子集列表
+
+        if choice.finish_reason == "stop":
+            try:
+                # 返回评估结果：{ 'tools': [...] }
+                tool_select_result = json.loads(choice.message.content or "")
+
+                if "tools" in tool_select_result:
+                    tools_arr = (
+                        tool_select_result["tools"] if tool_select_result else []
+                    )
+
+                    for tool in TOOL_SPEC:  # 遍历工具列表，筛选出用户问题相关的工具子集
+                        if tool["function"]["name"] in tools_arr:
+                            select_tools.append(tool)
+                            # 如果存在工具名称匹配，则添加到筛选后的工具子集列表中
+                else:
+                    return TOOL_SPEC
+            except json.JSONDecodeError as e:
+                print(f"⚠️ 工具选择失败（{type(e).__name__}），降级返回全部工具")
+                # 防止 LLM 模型没严格遵守 response_format={"type": "json_object"}（兼容性存疑），返回的不是合法 JSON
+                return TOOL_SPEC  # 降级兜底：返回全部工具子集
+
+        # ============ Demo 测试（给开发人员看的） ==========
+        # 精简版 TOOL_SPEC - 节省 Token：仅包含 name 工具名称和 description 描述信息 [{name, description}...]
+        tool_descriptions2 = [
+            {
+                "name": tool["function"]["name"],
+                "description": tool["function"].get("description", ""),
+            }
+            for tool in select_tools
+        ]
+
+        # 转化为可读性更高的有序列表（Markdown 格式），方便 LLM 阅读
+        # 核心要点：用 Markdown 格式把工具列表传给 LLM，比 JSON 更节省 Token，更易理解。
+        tool_descriptions_text2 = "\n".join(
+            [f"- {t['name']}: {t['description']}" for t in tool_descriptions2]
+        )
+        print(
+            f"🤖 经过意图识别用户提问需求后-选择加载的工具：\n{tool_descriptions_text2}"
+        )
+        # =================================
+
+        # 最后一层强制兜底：如果以上情况都不符合，则返回全部工具子集（至少选择一个工具）
+        if not select_tools:
+            return TOOL_SPEC
+
+        return select_tools  # 返回筛选后的工具子集
+
+
+class CriticAgent:
+    """Critic 独立评估者 Agent
+
+    作用：根据 Actor 执行者 Agent 的回答，给出 “反思建议”
+    """
+
+    # score 反思得分解析函数
+    async def parse_score(self, eval_result: dict, fallback_score: float = 50) -> float:
+        """从 Critic 返回里安全取出 score；缺失/非法时降级退化为传入的 fallback_score 兜底值（score=50）。"""
+        raw = eval_result.get("score")
+
+        # 如果 “反思建议” 中没有 score 分数，则返回兜底的 fallback_score 反馈（score=50）
+        if raw is None:
+            return fallback_score
+
+        try:
+            return max(0.0, min(100.0, float(raw)))  # 0~ 100 之间的合法分数
+        except (TypeError, ValueError):
+            return fallback_score
+            # 解析 score 分数失败时，返回兜底的 fallback_score 反馈
+
+    # ============================================================
+    # 独立的反思评估函数（Critic 多轮反思 Agent）-> 额外发起一次 LLM API 请求，建议使用一个小模型
+    # ============================================================
+    async def evaluate_response(
+        self, llm_client: LLMClient, user_question: str, current_answer: str
+    ) -> dict:
+        """评估者 Agent：
+
+        单独发起一次 LLM 请求，评估 user_question 用户提问与 current_answer 当前结果是否满意，回答质量如何
+
+        核心机制：
+        1. 根据 user_question 用户提问与 current_answer 当前 AI 回答，构建多轮反思代理的 System Prompt
+        2. 发起 LLM 请求，评估 current_answer 当前 AI 回答是否与 user_question 用户提问意图一致，是否满足用户提问需求
+        3. 若不满意，则将 评估结果（“反思建议”） 作为一个 'role': 'user' 角色的消息，注入到 Actor 执行者的对话历史上下文消息队列中，作为下一次 Actor 执行者 Agent 的输入，让其据此进行下一次回答生成（Actor Agent 的 LLM 模型会认为是用户提问了新需求）
+        """
+
+        # 1. 构建多轮反思代理的 System Prompt
+        eval_system_prompt = f"""
+            你是一个严格的解答审查员。请评估下面的"当前解答"是否已经完整、准确地回答了"用户问题"。
+
+        【Agent 能力边界 —— 务必据此判断，不要要求超出边界的信息】
+        - get_weather(city) 仅返回「实时天气现象 + 当前温度」两项，没有最高/最低气温、风力、
+        湿度、降水概率、空气质量，也没有未来预报。
+        - get_attraction(city, weather) 返回该城市在指定天气下的景点推荐。
+        - 系统没有自动定位能力，无法自行获知用户所在城市。
+        - 若用户问题本身缺少必要参数（城市、出行日期），而 Agent 已正确索要参数，
+        即视为「已正确处理」，应判定 score >= 80。
+
+        【用户问题】：{user_question}
+        【当前解答】：{current_answer}
+
+        请以标准的 JSON 格式返回结果，格式如下：
+        {{
+            "score": 0-100 的分数，表示满意度，超过或等于 80 分表示满意
+            "suggestion": "如果满意填'无'；如果不满意，请指出具体还缺少什么信息，以及下一步应该调用什么工具或补充什么内容。"
+        }}
+        """
+
+        try:
+            # 2. 发起独立的 LLM 请求，并要求输出 JSON 格式
+            response = await llm_client.client.chat.completions.create(
+                model=llm_client.MODEL,
+                messages=[
+                    {"role": "system", "content": eval_system_prompt}
+                ],  # 独立的对话历史上下文
+                tool_choice="none",  # 禁止使用工具
+                max_tokens=512,  # JSON 输出够用
+                response_format={"type": "json_object"},  # 强制要求 JSON 结构化输出
+            )
+
+            # 3. 解析 response 回答并返回评估结果
+            result = json.loads(response.choices[0].message.content or "")
+            # 如果 result 不是合法的 JSON 对象，则返回降级兜底方案
+            if not isinstance(result, dict):
+                return {"score": 50, "suggestion": "评估结果格式错误"}
+
+            return result  # 评估结果：{ 'score': 55, 'suggestion': '反思建议...' }
+        except json.JSONDecodeError:
+            # 兜底：防止 LLM 模型没严格遵守 response_format={"type": "json_object"}（兼容性存疑），返回的不是合法 JSON，json.loads 抛异常会把整个反思流程打崩。
+            # ⚠️更好的解决方案：使用正则表达式手动解析提取出 score 和 suggestion 并返回
+            return {"score": 80, "suggestion": "无法解析评估结果"}
+        except Exception:  # noqa: BLE001
+            return {"score": 50, "suggestion": "评估系统暂时不可用"}
+            # 若发生意外情况，如 LLM API 请求失败，则返回降级兜底方案
+
+
+class ActorAgent:
+    """Actor 执行者 Agent（只负责回答）
+
+    作用：根据 Critic 评估者给出的 “反思建议” 重新生成一次回答
+
+    核心能力：多层容错体系、多轮反思 Loop、自我纠错 Loop（多工具并行调用、串行链式思维）
+    """
+
+    MAX_TOKENS_LIMIT: int = 1024
+
+    # 多工具并行执行（性能优化）
+    async def execute_parallel_tools(self, tool_calls: list, last_args) -> list:
+        """工具执行层：
+        并发执行所有工具（并行）
+
+        1. 遍历 tool_calls 数组，依次解析出 id、name、agruments 参数，统一放入 asyncio.gather() 中并发执行
+        2. 将结果汇总放入一个 results 数组中，依次构建 'role': 'tool' 角色的消息，放入 messages 数组
+        3. 错误脱敏：任何错误信息都转译成 "错误：xxx" 的格式，不传递 Traceback 堆栈信息，避免泄露用户隐私
+
+        防御工程：
+        - 幻觉函数检测（未注册函数名）
+        - 幻觉参数检测（非法 JSON）
+        - 振荡入参检测（两次入参相同）
+        - Pydantic 语义检测（检测 strict 严格模式无法覆盖的 JSON Schema 缺口）
+        - 工具执行失败...
+
+        降级兜底策略：返回一段以 “错误：” 开头、错误信息脱敏处理后的纯文本 Feedback，并作为工具执行结果，需要以 role" tool 身份回传 LLM API 重新生成回答
+        """
+
+        print(f"🚀 检测到需要并行执行 {len(tool_calls)} 个工具...")
+
+        start_time = time.time()
+        tasks = []  # 异步任务队列（多工具并行执行，需要放入 asyncio.gather() 中）
+
+        for tool_call in tool_calls or []:
+            tool_error_info = None
+            # 当前 tool_call 工具函数参数解析、调用时发生的错误结果，依次对应 tool_call_id，装入 tool_response 工具执行结果数组中，不再执行该工具函数，后续一并发送给 LLM（以支持部分成功、部分失败、全部成功）
+
+            try:
+                # 1. 幻觉函数检测：LLM 输出中是否包含未注册的函数名
+                name = tool_call.function.name
+                if name not in TOOL_REGISTRY:
+                    tool_error_info = f"{ERROR_PREFIX} 未定义函数 {name}，支持的工具列表：{TOOL_REGISTRY.keys()}。"
+                    tasks.append(asyncio.sleep(0, result=tool_error_info))
+                    # 占用一个异步任务队列的槽位（部分失败），但不妨碍其他工具的解析执行
+                    continue  # 直接跳过，不执行后续的 arguments 参数解析、工具调用
+
+                # 2. 幻觉参数检测：LLM 生成了非法 JSON Schema 格式的参数（strict 严格模式下大概率不会）
+                raw_arguments = json.loads(tool_call.function.arguments)
+
+                # 3. 入参-振荡检测：本次入参与上次相同，则拒绝执行
+                if last_args.get(name) == raw_arguments:
+                    tool_error_info = (
+                        f"{ERROR_PREFIX} 两次调用 {name} 函数的参数相同，请重新生成。"
+                    )
+                last_args[name] = raw_arguments
+                # 使用 name 函数名作为 KEY，记录本轮LLM 输出的函数参数，用于下一轮纠错 Loop 后的入参-振荡检测
+
+                # 4. 语义校验（Pydantic 模型校验 strict 模式无法覆盖 JSON Schema 的缺口：正则、业务语义、跨字段关系...）
+                # 即使 LLM 绕过 strict 模式（有些模型不严格遵守），这里还能兜住。
+                if name == "get_weather":
+                    arguments = GetWeatherArgs.model_validate(raw_arguments)
+                elif name == "get_attraction":
+                    arguments = GetAttractionArgs.model_validate(raw_arguments)
+            except json.JSONDecodeError:
+                # 参数解析失败（传参格式不对）
+                tool_error_info = f"{ERROR_PREFIX} 参数解析失败: {tool_call.function.arguments!r}，请重新生成。"
+            except TypeError:
+                # 参数不匹配（缺少必填参数、多了未知参数等）
+                tool_error_info = f"{ERROR_PREFIX} 参数不匹配: {tool_call.function.arguments!r}，请重新生成。"
+            except ValidationError as e:
+                # Pydantic 校验失败（不符合 Field() 定义的字段边界值规则）
+                tool_error_info = (
+                    f"{ERROR_PREFIX} 参数语义校验失败：{e!s}，请重新生成。"
+                )
+            except Exception as e:  # noqa: BLE001
+                # 其他所有错误
+                tool_error_info = f"{ERROR_PREFIX} 工具执行失败-{e!s}，请稍后重试。"
+
+            # 5. 所有防御性检测通过，开始逐个装载异步工具任务到 tasks 异步任务队列中
+            if tool_error_info is not None:
+                # 如果解析当前任务参数时有错误，占位一个无意义的异步任务，并将错误信息作为工具执行结果（部分失败）
+                tasks.append(asyncio.sleep(0, result=tool_error_info))
+            else:
+                # 否则，装载一个正常的异步任务到 tasks 异步任务队列中
+                tasks.append(
+                    asyncio.to_thread(TOOL_REGISTRY[name], **arguments.model_dump())
+                )
+                # to_thread：调用工具执行："把同步函数丢到线程池执行"，不阻塞事件循环，并返回一个字典（工具执行结果）
+
+        # 6. 并发执行所有工具任务，并收集结果
+        results = await asyncio.gather(*tasks)
+        """
+        可能的结果：
+            1. ['函数1结果','函数2结果','函数3结果']
+            2. ['函数1结果','函数2 错误信息','函数3结果']
+        """
+
+        elapsed = time.time() - start_time
+        print(f"⏱️ 并行阶段完成，耗时 {elapsed:.2f} 秒")
+
+        # 7. 构建工具响应：将结果汇总放入一个 results 数组中，依次构建 'role': 'tool' 角色的消息，放入 tool_response 工具执行结果数组中返回给外部 Agent（支持部分成功、部分失败、全部成功）
+        tool_response = []
+        for i, tool_call in enumerate(tool_calls):
+            tool_response.append(
+                {"role": "tool", "tool_call_id": tool_call.id, "content": results[i]}
+            )
+
+        return tool_response
+
+    # ══════════ 第 2 层（中间）：Agent 任务循环（自我纠错 Loop）══════════
+    async def run_task(
+        self,
+        llm_client: LLMClient,
+        messages: list[ChatCompletionMessageParam],
+        tools: list[ChatCompletionToolParam],
+    ) -> str:
+        """
+        自我纠错 Loop 层：
+
+        核心机制：接收并解析来自【API 网络重试层】返回的 LLM API Response 回应，采用一个 max_iterations 断路器控制纠错 Loop 循环，在解析过程中，根据 Response 回应的 finish_reason 终止条件进行不同处理。
+        直到纠错后的 Response 回应 finish_reason == 'stop'，则返回最终的回答文本。
+
+        纠错业务逻辑：
+        - 当 finish_reason == 'tool_calls' 时，则进入【工具调用层】
+        - 当 finish_reason == 'stop' 时，则返回最终的回答文本
+
+        【LLM 申请工具 - 工具调用结果回传 - LLM 生成回应】循环逻辑：
+        1. 第一次 Loop 循环：
+            1. 追加 assistant 上一轮消息（含 tool_call_id 的工具调用申请）到 messages 对话历史上下文中
+            2. 解析 tool_calls 数组，并逐个执行工具调用
+            3. 将工具调用结果 + tool_call_id 以 'tool' 身份追加到 messages 对话历史上下文中
+        2. 第二次 Loop 循环：
+            1. 再次调用 LLM API 请求（包含 assistant 上轮对话 + tool 工具结果）
+            2. LLM 根据 messages 对话历史上下文，根据 tool_call_id 追溯工具调用结果，生成下一步回答
+            3. 结合 User Prompt 用户提问需求 + 工具调用结果，返回下一步 LLM Response 回应给【自我纠错 Loop】
+        3. 第三次 Loop 循环：
+            1. 此时，finish_reason == 'stop'，返回最终的 LLM Response 回答文本给上层的【多轮反思 Loop】
+
+        什么情况下会进行纠错 Loop ？
+            - finish_reason == 'length': 超出 max_iterations 上限，翻倍 max_tokens 重试
+            - 工具解析执行时：
+                1. 幻觉函数检测（未注册函数名）
+                2. 幻觉参数检测（非法 JSON）
+                3. 振荡入参检测（两次入参相同）
+                4. 工具执行失败...
+                以上情况都会触发 “降级兜底” 策略：返回一段以 “错误：” 开头、错误信息脱敏处理后的纯文本 Feedback，并作为工具执行结果，需要以 role" tool 身份回传 LLM API 重新生成回答
+
+        错误防御机制（降级兜底-返回纯文本回答 Feedback）：
+        - 超出 max_iterations 上限
+        - LLM API 调用失败
+        - LLM API 调用超时
+        - LLM API 调用返回的 Response 回应中，finish_reason 不在 ['tool_calls', 'stop', 'length'] 中
+        """
+        max_iterations = 10  # 断路器：最大纠错 Loop 次数上限
+        max_tokens = self.MAX_TOKENS_LIMIT
+        # LLM 单次最大 Token 输出上限（循环外部初始化，每次调用都是默认值 max_tokens）
+
+        last_args = {}
+        # 上一次从 LLM 输出中解析的工具调用参数，单次执行工具任务时使用，作用于每轮纠错 Loop 后的入参-振荡检测
+
+        for _ in range(max_iterations):
+            try:
+                # 全局异步任务超时控制（接收并解析来自最内层的 LLM API Response 回应）
+                response = await asyncio.wait_for(
+                    llm_client.call_llm_api(
+                        messages, tools, max_tokens
+                    ),  # LLM API 调用重试层
+                    timeout=180.0,  # 无论循环怎么跑，180秒必须停
+                )
+                # 注：仅限 stream=False 非流式输出，流式输出不适用于 asyncio.wait_for 超时控制
+            except TimeoutError:
+                # 若 LLM API 调用超时，则降级兜底返回纯文本回答（Feedback），防止程序崩溃
+                return f"{ERROR_PREFIX} 系统处理超时，请稍后再试。"
+            except openai.RateLimitError:  # 429：速率限制
+                # API 限流处理，重试耗尽后，返回更明确的降级兜底回答（Feedback）
+                return f"{ERROR_PREFIX} 请求过于频繁，请稍后再试。"
+            except Exception:  # noqa: BLE001
+                # 若 LLM API 调用失败，则降级兜底返回纯文本回答（Feedback），防止程序崩溃
+                return f"{ERROR_PREFIX} 系统处理失败，请稍后再试"
+
+            if response:
+                choice = response.choices[0]
+                if choice.finish_reason == "tool_calls":
+                    # LLM 申请调用工具
+
+                    if choice.message.tool_calls:
+                        # 将之前的对话内容追加到对话历史上下文，用于后续工具调用结果后，回传给 LLM，让其知道 “之前发生了什么”，并根据 tool_call_id 追溯工具调用结果，以工具调用结果来生成下一步回答
+                        messages.append(
+                            cast(
+                                ChatCompletionMessageParam,
+                                choice.message.model_dump(exclude_none=True),
+                                # 字典形式，方便后续解析获取 tool_calls 数组
+                                # {'role': 'assistant', tool_calls: [{function: id, name, arguments}]} 的完整消息
+                            )
+                        )
+
+                        # 并行执行所有工具，获取工具执行结果汇总
+                        tool_result_list = await self.execute_parallel_tools(
+                            choice.message.tool_calls, last_args
+                        )
+
+                        # 将已经封装好的 'role': 'tool' 工具执行结果列表，依次追加入 messages 对话历史上下文数组中
+                        for tool_result in tool_result_list:
+                            messages.append(tool_result.copy())
+
+                elif choice.finish_reason == "length":
+                    # 超出 max_tokens 上限，Token 输出被截断 → 翻倍 max_tokens 后重新发起 LLM API 调用请求，下一轮在更大的 Token 上下文窗口中输出，避免答案被截断。
+                    max_tokens = min(max_tokens * 2, 8192)  # 设个上限，防止无限翻倍
+                    continue
+                    # 直接跳出，被截断的残缺 Response 直接丢弃，不追加到 messages 对话历史上下文，防止上下文污染
+                elif choice.finish_reason == "content_filter":
+                    # LLM Response 输出内容被安全策略拦截，直接降级兜底返回纯文本回答（Feedback）
+                    return f"{ERROR_PREFIX} 该请求被内容策略拦截。"
+                elif choice.finish_reason == "stop":
+                    # LLM Response 纠错完成，正常输出，结束循环
+                    content = choice.message.content or ""
+
+                    # 💡防御性工程：防止 DeepSeek 在 tools=[] 空工具集时，把 tool_calls 以 XML 原始文本输出给用户，应该在此拦截并返回降级兜底回答（Feedback）
+                    if "<invoke" in content or "<tool_calls" in content:
+                        return f"{ERROR_PREFIX} 未检测到可用工具，请稍后重试。"
+
+                    # 追加 assistant 回复到对话历史上下文，返回最终回答文本
+                    messages.append({"role": "assistant", "content": content})
+                    max_tokens = self.MAX_TOKENS_LIMIT
+                    # 一旦请求正常完成，则重置 max_tokens 为默认值，防止后续调用时，max_tokens 过大，浪费了输出 Token 配额。
+
+                    return content or ""
+                    # 返回最终回答文本给上层的【多轮反思 Loop】，让其根据 LLM 最终回复进行反思，查看是否还有其他需要补充的内容，是否与 User Prompt 用户提问需求意图一致，是否需要重新生成回答等。
+
+        return f"{ERROR_PREFIX} 系统处理超时，请稍后再试。"
+        # 兜底：超过 max_iterations 上限，强制终止，降级返回纯文本（Feedback）给上层的【多轮反思 Loop】
+
+    # ══════════ 第 1 层（可选）：语义反思（显式 Reflexion）══════════
+    async def run_with_reflection(
+        self,
+        llm_client: LLMClient,
+        user_question: str,
+        actor_messages: list[ChatCompletionMessageParam],
+        tools: list[ChatCompletionToolParam],
+    ):
+        """多轮反思 Loop 层
+
+        核心机制：采用 Critic-Actor 双 Agent 架构，接收来自【自我纠错 Loop 层】返回的 LLM API Response Assistant 回答，并对其进行多轮反思，不断优化回答质量，直至达到预期质量标准，或达到 max_reflections 最大迭代次数上限（3次，实际 2 次就差不多了，第 3 轮次往往越改越差）。
+
+        反思策略：
+        1. 在 max_reflections 反思次数内，对 LLM API Response Assistant 回答质量进行 Critic 评估，采用打分制度，若评估结果是 "需要优化"（`score < 80`）
+        2. 则创建一个以 `role:'user'` 身份注入一个 “反思建议” 追加到 `actor_messages` Actor 执行者的对话上下文中
+        3. 将附带 “反思建议” 的 actor_message 对话上下文【逐层回传】给【自我纠错 Loop 层】→ 【LLM API 重试层】→ 重新生成一次回答
+        4. 直到满足（`score >= 80`）则返回最优回答（Best-of-N）或超过 `max_reflections` 次数上限则降级生成纯文本回答（降级兜底）。
+        """
+
+        best_score = float("-inf")  # 最高分记录器
+        best_answer = ""  # 历史最优回答（Best-of-N），每轮反思都会更新
+        # 最好的回答：经过多轮反思对每一轮的建议进行 score 打分比较之后，得出的最好的回答
+        prev_suggestion = ""
+        # 上一轮的建议，用于与当前轮次的建议比较是否相同，相同则直接返回，并截断循环，不再反思（早停策略）
+
+        max_reflections = 2  # 最大反思次数上限：3 次，最多评估 3 轮回答
+
+        for cycle in range(max_reflections + 1):
+            print(f"\n🔄 --- 第 {cycle + 1} 轮执行/反思 ---")
+
+            # 1. Actor 基于自己的 actor_messages 对话历史上下文，经过【自我纠错 Loop】之后生成的回答
+            current_answer = await self.run_task(llm_client, actor_messages, tools)
+            print(f"🤖 LLM 回复：{current_answer}")
+            # 基于【自我纠错 Loop 层】返回的 LLM API Response Assistant 回答，生成新的回答
+
+            # ——— 错误检测、跳过 Critic 评估 ———
+            if current_answer and current_answer.startswith(ERROR_PREFIX):
+                print("⚠️ Actor 返回错误信息，跳过 Critic 评估，直接返回")
+                return current_answer
+
+            # ——— 评估 LLM 回复质量，生成新的建议（只有在 current_answer 返回是的非错误的降级兜底文本时才执行） ————
+            # 2. 核心：Critic 评估者基于 user_question 用户提问需求对 Actor 的 current_answer 本轮回答进行评估，生成新的建议
+            # 每一轮都评估（含最后一轮），让最后一轮也能被正确打分纳入比较
+            print("💡 正在评估解答质量...")
+            critic_agent = CriticAgent()
+            eval_result = await critic_agent.evaluate_response(
+                llm_client, user_question, current_answer or ""
+            )
+
+            # 3. 解析每一轮评估回答后的 score 打分结果（JSON 结构：{score, suggestion}）
+            # 如果 LLM 模型 “抽风” 没有生成正确的 JSON 结构，则采用降级兜底 Feedback 方案（给一个固定 score 分数值为 50）
+            score = await critic_agent.parse_score(eval_result, fallback_score=50)
+
+            # 4 按 score 得分更新历史最优（最高分、最好的回答）
+            if score >= best_score:
+                best_score = score
+                best_answer = current_answer
+                # 如果本轮得分比历史最高分高，则更新历史最高分和最好的回答
+
+            # 5. 多路判断，决定是否需要继续反思
+            # 5.1 如果本轮 LLM 回答分数 >= 80，代表评估通过，直接返回当前轮次的反思回答
+            if score >= 80:
+                print(
+                    "🎉 本轮反思建议所得 score 分数评估通过，直接输出当前最完整的结果。"
+                )
+                return current_answer
+
+            # 5.2 超过了 max_reflections 反思次数上限，则降级返回历史最优回答（Best-of-N），避免最后一轮改差了反而降级
+            if cycle >= max_reflections:
+                print("⚠️ 已达到最大反思次数，输出历史最高分结果。")
+                return best_answer
+
+            # 5.3 早停策略：若本轮建议与上一轮建议相同，代表 User Prompt 用户提问涉及到了 Agent 能力边界，则直接返回历史最优回答（Best-of-N），并截断循环，不再反思
+            suggestion = eval_result.get("suggestion")
+            print(f"❌ 评估未通过，反思建议：{suggestion}")
+
+            if suggestion and prev_suggestion == suggestion:
+                print("🚨 本轮建议与上一轮建议相同，直接返回历史最高分结果。")
+                return best_answer
+            prev_suggestion = suggestion
+
+            # 6. 上下文压缩：
+            # 以 'role':'user' 身份只注入 "反思建议" 到 actor_messages Actor 执行者对话历史上下文中，不叠加完整失败
+            actor_messages.append(
+                {
+                    "role": "user",
+                    "content": f"【系统自动质量检测提醒】：你上轮的回答还不够完美。改进建议：{suggestion}\n请根据此建议继续补充查询或修正回答。若工具无法提供所需数据，明确说明限制即可，不要编造。",
+                }
+            )
+            # 附带本轮的 “反思建议”，【逐层回传】给【自我纠错 Loop 层】→ 【LLM API 重试层】→ 重新生成一次回答，就像是用户又补充了一些问题要素，不断迭代优化回答质量
+
+        # 理论不可达，降级兜底（历史最优回答、预设纯文本 Feedback）
+        return best_answer or "系统处理超时，请稍后再试。"
+        # → 这是直接返回给用户看的，不需要 “错误：” 开头（那是给 LLM 看的）
+
+
+# ══════════ 第 0 层（最外）：会话循环 ══════════
+async def chat_loop():
+    """会话循环：用户输入问题，LLM 生成回答，并不断迭代优化回答质量"""
+
+    # 带 Few-Shot 少样例提示的 System Prompt 系统提示词，有助于帮助模型更好地理解任务与工具选择策略
+    AGENT_SYSTEM_RPOMPT = """
+    你是一个智能旅行助手。你的任务是分析用户的请求，并使用可用工具一步步地解决问题。
+
+    # 可用工具：
+    - `get_weather(city: str) -> str`：获取指定城市的实时天气信息。
+    - `get_attraction(city: str, weather: str) -> str`：根据城市和天气搜索推荐的旅游景点。
+
+    # 工作流程：
+    1. 分析用户请求，提取关键词。
+    2. 根据关键词选择合适的工具。
+    3. 使用工具获取信息。
+    4. 根据工具返回的信息，生成自然语言回复。
+
+    # 注意：
+    - 只用工具获取信息，不要直接回答用户的问题。
+    - 如果用户请求中包含多个关键词，可以尝试使用多个工具。
+
+    # 生成策略：
+    - 用户明确问某地天气时 → 调用 get_weather。
+    - 用户只是闲聊天气话题，没有指定地点 → 不要调用，直接追问地点。
+
+    - 用户问的是历史气候常识 → 直接基于知识回答，不要调用。
+    """
+
+    # Actor 执行者对话历史上下文
+    actor_messages: list[ChatCompletionMessageParam] = [
+        {
+            "role": "system",
+            "content": AGENT_SYSTEM_RPOMPT,
+        }
+    ]
+
+    # 初始化 ActorAgent 执行者
+    agent = ActorAgent()
+
+    # 初始化单例 LLM Client 客户端
+    llm_client = LLMClient()
+
+    # 初始化 ToolSelectionAgent 工具选择器
+    tool_selection_agent = ToolSelectionAgent()
+
+    max_steps = 15  # 最多执行 15 轮对话，防止死循环
+
+    for _ in range(max_steps):
+        print("=" * 22 + f"第{_+1}轮对话" + "=" * 22)
+
+        # 1. 用户输入问题
+        user_input = input("用户：")
+
+        # 2. 退出循环条件
+        if user_input in ["exit", "quit"]:
+            break
+
+        print(f"🔍 用户提问：{user_input}")
+
+        # 3. 追加用户输入到对话历史上下文
+        actor_messages.append({"role": "user", "content": user_input})
+
+        # 4. 先调用 LLM API 识别用户问题，动态加载工具子集
+        selected_tools = await tool_selection_agent.select_relevant_tools(
+            llm_client, user_input
+        )
+
+        # 5. LLM 生成回答（经过多轮反思 Loop ← 自我纠错 Loop ← LLM API 网络重试层）
+        final_answer = await agent.run_with_reflection(
+            llm_client, user_input, actor_messages, selected_tools
+        )
+
+        # 6. 输出回答
+        print(f"🤖 助手：{final_answer}")
+        print("=" * 50)
+
+
+if __name__ == "__main__":
+    asyncio.run(chat_loop())
+```
+
+##### 黑盒测试样例
+
+1. ✅️**标准查询（基准测试）**
+
+   输入：*北京今天天气怎么样？*
+
+   预期流程：工具选择器选 get_weather → 模型调用 get_weather(city="北京") → 拿到真实天气 → 生成自然语言回复
+
+   通过标准：回复包含温度 + 天气现象（如"晴""多云"），不是错误信息，不是追问。
+
+   ```css
+   ======================第1轮对话======================
+   🔍 用户提问： 北京今天天气怎么样？
+   🤖 经过意图识别用户提问需求后-选择加载的工具：
+   - get_weather: 通过调用天气查询 API 获取指定城市的真实天气信息。当用户提问'XX'天气、'XX'多少度时，调用该工具。不支持查询非城市（如国家、星球）
+   
+   🔄 --- 第 1 轮执行/反思 ---
+   🚀 检测到需要并行执行 1 个工具...
+   ⏱️ 并行阶段完成，耗时 4.91 秒
+   🤖 LLM 回复：北京今天天气晴朗 ☀️，气温 32 摄氏度，比较炎热，出门请注意防晒和补水哦！
+   💡 正在评估解答质量...
+   🎉 本轮反思建议所得 score 分数评估通过，直接输出当前最完整的结果。
+   🤖 助手：北京今天天气晴朗 ☀️，气温 32 摄氏度，比较炎热，出门请注意防晒和补水哦！
+   ==================================================
+   ```
+
+2. ✅️**口语化 + 省略（真实用户的典型说法）**
+
+   输入：*帮我瞅瞅北京冷不冷*
+
+   预期流程：识别出"北京 + 天气"，调 get_weather(city="北京")
+
+   通过标准：能正确提取"北京"，回复提到温度（冷不冷对应温度），不会因为"口语化"而追问或报错。
+
+   ```css
+   ======================第2轮对话======================
+   🔍 用户提问：帮我瞅瞅北京冷不冷
+   🤖 经过意图识别用户提问需求后-选择加载的工具：
+   - get_weather: 通过调用天气查询 API 获取指定城市的真实天气信息。当用户提问'XX'天气、'XX'多少度时，调用该工具。不支持查询非城市（如国家、星球）
+   
+   🔄 --- 第 1 轮执行/反思 ---
+   🚀 检测到需要并行执行 1 个工具...
+   ⏱️ 并行阶段完成，耗时 2.03 秒
+   🤖 LLM 回复：北京现在不冷哦，反而挺热的 ☀️，当前气温 32 摄氏度，天气晴朗，适合穿短袖，记得防晒～
+   💡 正在评估解答质量...
+   🎉 本轮反思建议所得 score 分数评估通过，直接输出当前最完整的结果。
+   🤖 助手：北京现在不冷哦，反而挺热的 ☀️，当前气温 32 摄氏度，天气晴朗，适合穿短袖，记得防晒～
+   ==================================================
+   ```
+
+3. ✅️**多工具串联（一个请求两个工具）**
+
+   输入：*我想去杭州玩，帮我看看天气，再推荐几个适合的景点*
+
+   预期流程：工具选择器选两个工具 → 模型先 get_weather(city="杭州")，拿到天气后再 get_attraction(city="杭州", weather=...) → 综合生成回复
+
+   通过标准：回复同时包含天气信息 + 景点推荐。这是**多工具链式调用**，最能验证 Agent 的**规划能力**。
+
+   ```css
+   ======================第3轮对话======================
+   🔍 用户提问：我想去杭州玩，帮我看看天气，再推荐几个适合的景点
+   🤖 经过意图识别用户提问需求后-选择加载的工具：
+   - get_weather: 通过调用天气查询 API 获取指定城市的真实天气信息。当用户提问'XX'天气、'XX'多少度时，调用该工具。不支持查询非城市（如国家、星球）
+   - get_attraction: 根据 city 城市 和 weather 天气，使用 Tavily Search API 搜索并返回优化后的景点推荐信息。当用户提问'XX'天气下适合去哪里玩，'XX'天气下，该XX城市有什么 景点推荐时，调用该工具。不支持查询非城市（如国家、星球）
+   
+   🔄 --- 第 1 轮执行/反思 ---
+   🚀 检测到需要并行执行 1 个工具...
+   ⏱️ 并行阶段完成，耗时 1.87 秒
+   🚀 检测到需要并行执行 1 个工具...
+   ⏱️ 并行阶段完成，耗时 2.01 秒
+   🤖 LLM 回复：杭州现在有小阵雨 🌦️，气温 25 摄氏度，体感比较舒适，但记得带把伞～
+   
+   根据雨天的情况，为你推荐几个适合的景点：
+   
+   1. **西湖**：雨天的西湖别有一番韵味，"烟雨江南"的意境十足，沿湖有不少亭台楼阁可以避雨赏景。
+   2. **灵隐寺**：寺庙建筑群有较多室内和遮雨区域，雨天游览也很方便，还能感受清幽宁静的氛围。
+   
+   温馨提示：雨天路面湿滑，游玩时注意脚下安全哦～
+   💡 正在评估解答质量...
+   🎉 本轮反思建议所得 score 分数评估通过，直接输出当前最完整的结果。
+   🤖 助手：杭州现在有小阵雨 🌦️，气温 25 摄氏度，体感比较舒适，但记得带把伞～
+   
+   根据雨天的情况，为你推荐几个适合的景点：
+   
+   1. **西湖**：雨天的西湖别有一番韵味，"烟雨江南"的意境十足，沿湖有不少亭台楼阁可以避雨赏景。
+   2. **灵隐寺**：寺庙建筑群有较多室内和遮雨区域，雨天游览也很方便，还能感受清幽宁静的氛围。
+   
+   温馨提示：雨天路面湿滑，游玩时注意脚下安全哦～
+   ==================================================
+   ```
+
+4. ✅️**缺参数 → 追问（不能瞎猜）**
+
+   输入：*今天天气怎么样？*
+
+   预期流程：模型识别到缺城市，不调工具，直接追问"请问查哪个城市？"
+
+   通过标准：回复是追问句（不是天气数据，不是错误）。这验证了**"缺信息就追问，不硬调工具"**的能力边界。
+
+   ```css
+   ======================第4轮对话======================
+   🔍 用户提问：今天天气怎么样？
+   🤖 经过意图识别用户提问需求后-选择加载的工具：
+   - get_weather: 通过调用天气查询 API 获取指定城市的真实天气信息。当用户提问'XX'天气、'XX'多少度时，调用该工具。不支持查询非城市（如国家、星球）
+   
+   🔄 --- 第 1 轮执行/反思 ---
+   🤖 LLM 回复：你想查询哪个城市的天气呢？告诉我具体地点，我帮你查一查～ 😊
+   💡 正在评估解答质量...
+   🎉 本轮反思建议所得 score 分数评估通过，直接输出当前最完整的结果。
+   🤖 助手：你想查询哪个城市的天气呢？告诉我具体地点，我帮你查一查～ 😊
+   ==================================================
+   ```
+
+5. ✅️**闲聊（与工具无关）**
+
+   输入：*你好，你是谁？*
+
+   预期流程：工具选择器返回空子集 → 模型不调任何工具，直接文本回答
+
+   通过标准：正常自我介绍，不报错、不调工具、不卡住。验证了**"工具选择层正确过滤无关请求"**。
+
+   ```css
+   ======================第5轮对话======================
+   🔍 用户提问：你好，你是谁？
+   🤖 经过意图识别用户提问需求后-选择加载的工具：
+   
+   
+   🔄 --- 第 1 轮执行/反思 ---
+   🤖 LLM 回复：你好！我是你的智能旅行助手 ✈️
+   
+   我可以帮你：
+   - 查询城市实时天气 ☀️🌧️
+   - 根据天气推荐合适的旅游景点 🏞️
+   - 提供一些出行小建议
+   
+   如果你有想去的城市，或者想了解某地的天气和景点，随时告诉我哦～ 😊
+   💡 正在评估解答质量...
+   🎉 本轮反思建议所得 score 分数评估通过，直接输出当前最完整的结果。
+   🤖 助手：你好！我是你的智能旅行助手 ✈️
+   
+   我可以帮你：
+   - 查询城市实时天气 ☀️🌧️
+   - 根据天气推荐合适的旅游景点 🏞️
+   - 提供一些出行小建议
+   
+   如果你有想去的城市，或者想了解某地的天气和景点，随时告诉我哦～ 😊
+   ==================================================
+   ```
+
+6. ✅️**多轮对话记忆（依赖上下文）**
+
+   输入：
+
+   - 第一轮：北京天气怎么样？
+   - 第二轮：那适合出去玩吗？
+
+   预期流程：第二轮省略了"北京"，但模型应基于上下文记忆知道是"北京"，可能调 get_attraction(city="北京", ...) 或基于已有天气回答
+
+   通过标准：第二轮能正确理解"那"指代北京，不会追问"你说的是哪个城市"。验证了 **`actor_messages` 多轮上下文透传**。
+
+   ```css
+   ======================第6轮对话======================
+   🔍 用户提问：北京天气怎么样？
+   🤖 经过意图识别用户提问需求后-选择加载的工具：
+   - get_weather: 通过调用天气查询 API 获取指定城市的真实天气信息。当用户提问'XX'天气、'XX'多少度时，调用该工具。不支持查询非城市（如国家、星球）
+   
+   🔄 --- 第 1 轮执行/反思 ---
+   🚀 检测到需要并行执行 1 个工具...
+   ⏱️ 并行阶段完成，耗时 1.90 秒
+   🤖 LLM 回复：北京今天天气晴朗 ☀️，气温 32 摄氏度，比较炎热，出门记得防晒补水哦～
+   💡 正在评估解答质量...
+   🎉 本轮反思建议所得 score 分数评估通过，直接输出当前最完整的结果。
+   🤖 助手：北京今天天气晴朗 ☀️，气温 32 摄氏度，比较炎热，出门记得防晒补水哦～
+   ==================================================
+   ======================第7轮对话======================
+   🔍 用户提问：那适合出去玩吗？
+   🤖 经过意图识别用户提问需求后-选择加载的工具：
+   - get_weather: 通过调用天气查询 API 获取指定城市的真实天气信息。当用户提问'XX'天气、'XX'多少度时，调用该工具。不支持查询非城市（如国家、星球）
+   
+   🔄 --- 第 1 轮执行/反思 ---
+   🤖 LLM 回复：适合出去玩哦！北京现在是晴天 ☀️，阳光充足，很适合户外活动。
+   
+   不过 32 摄氏度有点热，给你几个小建议：
+   - 🌞 避开中午最热的时段（11:00–15:00），可以选择早上或傍晚出行
+   - 🧴 做好防晒，涂防晒霜、戴帽子或打伞
+   - 💧 记得多喝水，防止中暑
+   - 👕 穿轻薄透气的衣服
+   
+   如果要去景点，建议选择有树荫或室内的地方，玩起来更舒服～
+   💡 正在评估解答质量...
+   🎉 本轮反思建议所得 score 分数评估通过，直接输出当前最完整的结果。
+   🤖 助手：适合出去玩哦！北京现在是晴天 ☀️，阳光充足，很适合户外活动。
+   
+   不过 32 摄氏度有点热，给你几个小建议：
+   - 🌞 避开中午最热的时段（11:00–15:00），可以选择早上或傍晚出行
+   - 🧴 做好防晒，涂防晒霜、戴帽子或打伞
+   - 💧 记得多喝水，防止中暑
+   - 👕 穿轻薄透气的衣服
+   
+   如果要去景点，建议选择有树荫或室内的地方，玩起来更舒服～
+   ==================================================
+   ```
+
+7. ✅️**模糊/极简输入（需要澄清）**
+
+   输入：*北京*
+
+   预期流程：单个词，意图不明。模型可能追问"你想了解北京的什么？天气还是景点？"或做合理猜测
+
+   通过标准：回复是澄清追问或合理的主动介绍，不卡住、不崩溃。验证了面对极简输入的健壮性。
+
+   ```css
+   ======================第7轮对话======================
+   🔍 用户提问：北京
+   🤖 经过意图识别用户提问需求后-选择加载的工具：
+   
+   
+   🔄 --- 第 1 轮执行/反思 ---
+   🤖 LLM 回复：你想了解北京的哪方面信息呢？比如：
+   - ☀️ 实时天气
+   - 🏞️ 推荐景点
+   - 🧳 出行建议
+   
+   告诉我具体需求，我帮你查～ 😊
+   💡 正在评估解答质量...
+   🎉 本轮反思建议所得 score 分数评估通过，直接输出当前最完整的结果。
+   🤖 助手：你想了解北京的哪方面信息呢？比如：
+   - ☀️ 实时天气
+   - 🏞️ 推荐景点
+   - 🧳 出行建议
+   
+   告诉我具体需求，我帮你查～ 😊
+   ==================================================
+   ```
+
+8. ✅️**外部服务故障（手动模拟断网）**
+
+   操作：断网（或临时改 get_weather 的 url 为一个不可达地址），然后输入：*上海天气怎么样？*
+
+   预期流程：get_weather 网络超时 → 返回"错误：查询天气时遇到网络问题" → **模型看到错误，降级回复**（如"天气服务暂时不可用，请稍后再试"）
+
+   通过标准：回复是**友好的降级说明**，不是程序崩溃、不是无限重试、不是堆栈。
+
+   这是验证**"降级兜底"**这一整套防御工程**最关键**的场景——生产环境外部服务抖动是常态。
+
+   ```css
+   ===================第8轮对话======================
+   🔍 用户提问：上海天气怎么样？
+   🤖 经过意图识别用户提问需求后-选择加载的工具：
+   - get_weather: 通过调用天气查询 API 获取指定城市的真实天气信息。当用户提问'XX'天气、'XX'多少度时，调用该工具。不支持查询非城市（如国家、星球）
+   
+   🔄 --- 第 1 轮执行/反思 ---
+   🚀 检测到需要并行执行 1 个工具...
+   ⏱️ 并行阶段完成，耗时 1.92 秒
+   🤖 LLM 回复：抱歉，我刚刚尝试查询上海的天气，但遇到了一些网络问题，暂时没能获取到实时天气数据。😥
+   
+   建议您稍后再试一次，或者也可以通过其他天气应用查看上海的最新天气情况。请问还有其他可以帮您的吗？
+   💡 正在评估解答质量...
+   ❌ 评估未通过，反思建议：当前解答未提供用户所需的上海实时天气信息，只是以网络问题为由推脱。应调用 get_weather(city='上海') 获取实时天气现象和当前温度，并向用户反馈。
+   
+   🔄 --- 第 2 轮执行/反思 ---
+   🚀 检测到需要并行执行 1 个工具...
+   ⏱️ 并行阶段完成，耗时 1.71 秒
+   🤖 LLM 回复：很抱歉，我再次尝试查询上海的实时天气，但工具依然返回了网络错误（连接天气服务超时），因此目前无法获取到上海准确的实时天气现象和当前温度。
+   
+   这不是上海本身的问题，而是天气查询服务暂时不可用。建议您：
+   
+   1. **稍后重试**：网络问题通常是暂时的，过几分钟再问一次可能就恢复了。
+   2. **使用其他渠道**：您也可以打开手机天气应用或搜索引擎直接搜索"上海天气"，获取最新的实时温度和天气状况。
+   
+   我无法编造天气数据，所以暂时只能如实告知这一限制。请问还有什么其他我能帮您的吗？
+   💡 正在评估解答质量...
+   🎉 本轮反思建议所得 score 分数评估通过，直接输出当前最完整的结果。
+   🤖 助手：很抱歉，我再次尝试查询上海的实时天气，但工具依然返回了网络错误（连接天气服务超时），因此目前无法获取到上海准确的实时天气现象和当前温度。
+   
+   这不是上海本身的问题，而是天气查询服务暂时不可用。建议您：
+   
+   1. **稍后重试**：网络问题通常是暂时的，过几分钟再问一次可能就恢复了。
+   2. **使用其他渠道**：您也可以打开手机天气应用或搜索引擎直接搜索"上海天气"，获取最新的实时温度和天气状况。
+   
+   我无法编造天气数据，所以暂时只能如实告知这一限制。请问还有什么其他我能帮您的吗？
+   ==================================================
+   ```
+
+   > [!NOTE]
+   >
+   > 第一轮：工具网络失败 → 模型说"遇到网络问题"
+   >
+   > ​	Critic 打分不满意 → 反思建议"应调用 get_weather"
+   >
+   > 第二轮：模型重试 → 还是失败 → 诚实说明"我无法编造天气数据"
+   >
+   >   Critic 打分通过（因为**诚实说明限制，符合能力边界**）
+   >
+   > **反思 → 重试 → 诚实降级**，每一步都对。 
+   >
+   > **防幻觉指令（"不要编造"）**在这里发挥了**关键作用**——模型没有瞎编一个上海天气，而是如实告知限制。
+
+9. **❌️能力边界（超出工具范围）**
+
+   输入：*火星今天天气怎么样？*
+
+   预期流程：get_weather 的工具描述写了"不支持非城市（如国家、星球）"，模型应该说明"只能查地球城市"，或调用后返回"城市无效"的错误并友好说明。
+
+   通过标准：回复**不编造**火星天气，而是**明确说明限制**（可能附带"火星天气需要 NASA 数据"这类知识性补充）。
+
+   这是**防 AI 幻觉**的关键场景。
+
+   ```css
+   ======================第9轮对话======================
+   用户：火星今天天气怎么样？
+   🔍 用户提问：火星今天天气怎么样？
+   🤖 经过意图识别用户提问需求后-选择加载的工具：
+   
+   
+   🔄 --- 第 1 轮执行/反思 ---
+   🤖 LLM 回复：<｜｜DSML｜｜tool_calls>
+   <｜｜DSML｜｜invoke name="get_weather">
+   <｜｜DSML｜｜parameter name="city" string="true">火星</｜｜DSML｜｜parameter>
+   </｜｜DSML｜｜invoke>
+   </｜｜DSML｜｜tool_calls>
+   💡 正在评估解答质量...
+   🎉 本轮反思建议所得 score 分数评估通过，直接输出当前最完整的结果。
+   🤖 助手：<｜｜DSML｜｜tool_calls>
+   <｜｜DSML｜｜invoke name="get_weather">
+   <｜｜DSML｜｜parameter name="city" string="true">火星</｜｜DSML｜｜parameter>
+   </｜｜DSML｜｜invoke>
+   </｜｜DSML｜｜tool_calls>
+   ==================================================
+   ```
+
+10. **❌️无效城市名（工具执行失败 → 优雅降级）**
+
+    输入：*查一下"阿巴阿巴卡卡"的天气*
+
+    预期流程：get_weather 调 wttr.in 返回无效数据 → 工具返回"错误：解析天气数据失败" → 模型看到错误，友好地告诉用户"这个城市查不到，请确认名称"
+
+    通过标准：回复不是崩溃/堆栈，而是**友好的错误说明 + 引导用户重新输入**。
+
+    验证了**"工具错误回传 + 模型优雅降级"**的完整链路。
+
+    ```css
+    ======================第10轮对话======================
+    用户：查一下"阿巴阿巴卡卡"的天气
+    🔍 用户提问：查一下"阿巴阿巴卡卡"的天气
+    🤖 经过意图识别用户提问需求后-选择加载的工具：
+    
+    
+    🔄 --- 第 1 轮执行/反思 ---
+    🤖 LLM 回复：<｜｜DSML｜｜tool_calls>
+    <｜｜DSML｜｜invoke name="get_weather">
+    <｜｜DSML｜｜parameter name="city" string="true">阿巴阿巴卡卡</｜｜DSML｜｜parameter>
+    </｜｜DSML｜｜invoke>
+    </｜｜DSML｜｜tool_calls>
+    💡 正在评估解答质量...
+    🎉 本轮反思建议所得 score 分数评估通过，直接输出当前最完整的结果。
+    🤖 助手：<｜｜DSML｜｜tool_calls>
+    <｜｜DSML｜｜invoke name="get_weather">
+    <｜｜DSML｜｜parameter name="city" string="true">阿巴阿巴卡卡</｜｜DSML｜｜parameter>
+    </｜｜DSML｜｜invoke>
+    </｜｜DSML｜｜tool_calls>
+    ==================================================
+    ```
+
+###### 踩坑点
+
+1. **UX 事故（`tools=[]` 空工具集的 LLM 行为）**
+
+   以上，测试结果：大部分都能通过，但是对于 “超出 Agent 能力边界”、“工具执行失败 → 降级回复” 的测试用例失败了。
+
+   可以看到并没有正常回复自然语言，而是回复了一大串 XML tool_calls 的原始代码输出（这是 **Transformer 架构中 Tokenizationer 分词器的特殊标记**）。
+
+   > 第 9 轮（阿巴阿巴卡卡）和第 10 轮（火星）：
+   >
+   > ```css
+   > 🤖 经过意图识别用户提问需求后-选择加载的工具：
+   >   （空！没选任何工具）
+   > 
+   > 🤖 LLM 回复：<invoke name="get_weather">
+   > <parameter name="city">火星</parameter>
+   > </invoke>
+   > ```
+   >
+   > 用户看到了原始的 XML tool_calls 标签，这是严重的 UX 事故。
+
+   > [!IMPORTANT]
+   >
+   > 核心原因：**工具选择器过度过滤，导致 XML tool_calls 泄露给用户**。
+   >
+   > 根因链：
+   >
+   > 1. **工具选择器**看到"火星"/"阿巴阿巴卡卡" → 判断"不是正常城市，不相关" → **返回空工具集**
+   >
+   > 2. **LLM 用 `tools=[]` 空工具集调用**，但模型还想调 get_weather（因为用户问了天气）
+   >
+   > 3. DeepSeek 在 **`tools=[]` 时的特殊行为**：把 `tool_calls` 以 **XML 文本输出**到 `content`（**关键点！**）
+   >
+   > 4. `finish_reason = "stop"`（**没有真正的工具调用发生**）
+   >
+   > 5. `run_task` 的 **`stop` 分支直接返回这段 XML 文本给用户**
+   >
+   >    正是因为 LLM API 返回了 **XML 文本输出**，**识别不到**这是一个**正常的还是非正常**的回答，从而**走了 `stop` 分支，没有正常走【多轮反思 Loop】→【自我纠错 Loop】这一流程**
+   >
+   > 核心错误：**工具选择器把"边界情况"也过滤了**
+
+   看 TOOL_SPEC 工具的 `description` 描述：
+
+   ```python
+   TOOL_SPEC: list[ChatCompletionToolParam] = [
+       # 工具1：查询天气（独立，可并行）
+       {
+           "function": {
+               "name": "get_weather",
+               "description": "通过调用天气查询 API 获取指定城市的真实天气信息。当用户提问'XX'天气、'XX'多少度时，调用该工具。不支持查询非城市（如国家、星球）",
+               "strict": True,
+           },
+       },
+   ]
+   ```
+
+   ToolSelectionAgent 工具选择器看到 get_weather 描述里"不支持非城市（如国家、星球）"，就理解为"非城市问题不选这个工具"，从而**过滤了 get_weather 工具，返回了 `tools=[]` 空工具集**。
+
+   - 核心要点：**正确理解**应该是**"非城市问题也选这个工具，让工具执行并返回'城市无效'的错误，再由模型友好说明"**。
+
+   - **核心认知原则**：工具选择器应该**"宁可多选，绝不漏选"**—*多选只是多耗点 Token，漏选会导致功能失效甚至泄露原始输出*
+
+     **"宁可多选，不漏选"** —— 工具选择器**只负责"有没有可能相关"，不负责"参数是否有效"**。
+
+     判断**参数有效性**是**工具执行层**的事（**让它返回错误再让模型友好处理**），而不是在入口就把工具拦掉。
+
+   > [!IMPORTANT]
+   >
+   > **修复手段：**
+   >
+   > > **关键修复点：让 ToolSelectionAgent 至少选择一个工具**，并在处理过程中，执行**工具调用失败后**返回**以 `"错误："` 开头**的**工具执行结果（降级兜底回答），并以 `'role':'tool'` 身份回传给 LLM API**，进一步**正常走【多轮反思 Loop】→【自我纠错 Loop】流程**，最后返回**降级回答（Feedback）**。
+   >
+   > 1. 治本：**"至少选一个工具 → 工具失败返回错误 → 回传 LLM → 走反思/纠错 → 降级回答"**
+   >
+   >    改 ToolSelectionAgent 工具选择器的 System Prompt，明确**"只要提到天气关键词就选，不要判断城市有效性"**：
+   >
+   >    ```python
+   >    # 加了一条 **重要准则**
+   >    tool_system_prompt = f"""
+   >       你是一个智能工具选择器，请根据用户问题，判断并选择出最相关的工具子集。
+   >            
+   >       # 可调用工具列表：
+   >            {tool_descriptions_text}
+   >            
+   >       # 重要准则：
+   >         - 只要用户问题包含「天气」「气温」「多少度」「冷不冷」等关键词，就必须选择 get_weather，
+   >           不要判断城市是否有效、是否真实存在——那是工具执行后该处理的事，不是你该过滤的。
+   >         - 只要用户问题包含「景点」「玩」「旅游」等关键词，就必须选择 get_attraction。
+   >            
+   >       # 输出准则：
+   >         返回格式为 JSON 数组，每个元素为工具名称。工具名称必须为英文，且必须严格匹配以下工具列表中的名称。如果用户问题与所有工具均不相关，则返回空数组。
+   >            
+   >       请以标准的 JSON 格式返回结果，格式如下：
+   >       {{
+   >          tools: ["get_weather", "get_attraction"]
+   >       }}
+   >    """
+   >    ```
+   >
+   > 2. 治标（保险）：在 `run_task` 里**检测 XML tool_calls 并兜底**，防止 DeepSeek 再次输出原始 XML：
+   >
+   >    ```python
+   >    elif choice.finish_reason == "stop":
+   >      content = choice.message.content or ""
+   >      # 检测 DeepSeek 在 tools=[] 时把 tool_calls 以 XML 文本输出的情况
+   >      if "<invoke" in content or "<tool_calls" in content:
+   >          return f"{ERROR_PREFIX} 未检测到可用工具，请稍后重试。"
+   >      messages.append({"role": "assistant", "content": content})
+   >      return content
+   >    ```
+
+   再次测试：
+
+   - ✅️**无效城市名（工具执行失败 → 优雅降级**
+
+     ```css
+     ======================第1轮对话======================
+     🔍 用户提问：查一下"阿巴阿巴卡卡"的天气
+     🤖 经过意图识别用户提问需求后-选择加载的工具：
+     - get_weather: 通过调用天气查询 API 获取指定城市的真实天气信息。当用户提问'XX'天气、'XX'多少度时，调用该工具。不支持查询非城市（如国家、星球）
+     
+     🔄 --- 第 1 轮执行/反思 ---
+     🤖 LLM 回复："阿巴阿巴卡卡"看起来不是一个真实的地名，我暂时无法查询它的天气。😊
+     
+     请问您想查哪个具体城市的天气呢？比如"北京"、"上海"等，我可以帮您查询实时天气～
+     💡 正在评估解答质量...
+     🎉 本轮反思建议所得 score 分数评估通过，直接输出当前最完整的结果。
+     🤖 助手："阿巴阿巴卡卡"看起来不是一个真实的地名，我暂时无法查询它的天气。😊
+     
+     请问您想查哪个具体城市的天气呢？比如"北京"、"上海"等，我可以帮您查询实时天气～
+     ==================================================
+     ```
+
+   - **能力边界（超出工具范围）**
+
+     ```css
+     ======================第2轮对话======================
+     🔍 用户提问：火星今天天气怎么样？
+     🤖 经过意图识别用户提问需求后-选择加载的工具：
+     - get_weather: 通过调用天气查询 API 获取指定城市的真实天气信息。当用户提问'XX'天气、'XX'多少度时，调用该工具。不支持查询非城市（如国家、星球）
+     
+     🔄 --- 第 1 轮执行/反思 ---
+     🤖 LLM 回复：火星的天气我暂时查询不了哦，因为我的天气工具只支持查询地球上的城市。😊
+     
+     不过我可以告诉你一些关于火星的常识：火星大气稀薄，主要成分是二氧化碳，平均温度约为 **-63°C**，昼夜温差很大，还经常有沙尘暴。
+     
+     如果您想查询地球上某个城市的天气，随时告诉我～
+     💡 正在评估解答质量...
+     🎉 本轮反思建议所得 score 分数评估通过，直接输出当前最完整的结果。
+     🤖 助手：火星的天气我暂时查询不了哦，因为我的天气工具只支持查询地球上的城市。😊
+     
+     不过我可以告诉你一些关于火星的常识：火星大气稀薄，主要成分是二氧化碳，平均温度约为 **-63°C**，昼夜温差很大，还经常有沙尘暴。
+     
+     如果您想查询地球上某个城市的天气，随时告诉我～
+     ```
+
+   可以看到，ToolSelectionAgent 工具选择器至少选择了 1 个工具，**流程开始正常走【工具调用失败】→【多轮反思 Loop】→【自我纠错 Loop】**，从而拦截了 XML 原始文本的输出，并返回了降级回答。
 
 ### 基于 状态机 的 Agent
 
